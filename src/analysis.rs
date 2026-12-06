@@ -1,9 +1,11 @@
 use crate::{
+    config::Config,
+    economics::{EconomicEvent, EventKind, ECONOMIC_CHANNELS},
     market::{Candle, Interest, Quote},
     news::Signal,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Technical {
@@ -113,10 +115,99 @@ impl Technical {
     }
 }
 
+pub const ECONOMIC_SCOPES: usize = 3;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exposure {
+    Instrument,
+    RelatedMarket,
+    Macroeconomy,
+}
+
+impl Exposure {
+    fn index(self) -> usize {
+        match self {
+            Self::Instrument => 0,
+            Self::RelatedMarket => 1,
+            Self::Macroeconomy => 2,
+        }
+    }
+}
+
+struct ExposureRules {
+    instrument: BTreeSet<String>,
+    related_market: BTreeSet<String>,
+    macroeconomy: BTreeSet<String>,
+}
+
+fn normalized_entity(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl ExposureRules {
+    fn new(config: &Config) -> Self {
+        let symbol = config.symbol.to_ascii_uppercase();
+        let exposure = config
+            .news
+            .exposures
+            .get(&symbol)
+            .cloned()
+            .unwrap_or_default();
+        let aliases = |names: Vec<String>| {
+            names
+                .into_iter()
+                .map(|name| normalized_entity(&name))
+                .collect()
+        };
+        let mut instrument: BTreeSet<_> = aliases(exposure.instrument);
+        instrument.insert(normalized_entity(&symbol));
+        Self {
+            instrument,
+            related_market: aliases(exposure.related_market),
+            macroeconomy: aliases(exposure.macroeconomy),
+        }
+    }
+
+    fn classify(&self, event: &EconomicEvent) -> Option<Exposure> {
+        let name = normalized_entity(&event.affected_entity);
+        if name.is_empty() || name == "unknown" {
+            return None;
+        }
+        if self.instrument.contains(&name) {
+            Some(Exposure::Instrument)
+        } else if self.related_market.contains(&name) {
+            Some(Exposure::RelatedMarket)
+        } else if self.macroeconomy.contains(&name)
+            && matches!(
+                event.event,
+                EventKind::MonetaryPolicy
+                    | EventKind::FiscalPolicy
+                    | EventKind::MacroRelease
+                    | EventKind::Regulation
+            )
+        {
+            Some(Exposure::Macroeconomy)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SemanticContext {
+    pub scopes: [[Option<f64>; ECONOMIC_CHANNELS]; ECONOMIC_SCOPES],
+    pub dominant_event: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Context {
     pub market: Option<[Option<f64>; 6]>,
-    pub economics: Option<[Option<f64>; 6]>,
+    #[serde(default)]
+    pub semantic: Option<SemanticContext>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -131,14 +222,23 @@ pub struct Features {
     pub context: Context,
 }
 
-#[derive(Default)]
 pub struct FeatureEngine {
+    exposures: ExposureRules,
     technical: Option<Technical>,
     interest: Option<(Interest, Option<f64>)>,
-    signals: VecDeque<Signal>,
+    signals: VecDeque<(Signal, Exposure, u64)>,
 }
 
 impl FeatureEngine {
+    pub fn new(config: &Config) -> Self {
+        Self {
+            exposures: ExposureRules::new(config),
+            technical: None,
+            interest: None,
+            signals: VecDeque::new(),
+        }
+    }
+
     pub fn set_candles(&mut self, candles: &[Candle]) {
         if let Some(view) = Technical::from_candles(candles) {
             if self
@@ -161,11 +261,17 @@ impl FeatureEngine {
         self.interest = Some((value, change));
     }
 
-    pub fn add_signal(&mut self, signal: Signal) {
+    pub fn add_signal(&mut self, signal: Signal) -> Option<Exposure> {
+        let exposure = self.exposures.classify(&signal.event)?;
+        let key = u64::from_str_radix(&signal.id, 16).ok()?;
+        if let Some((_, previous, _)) = self.signals.iter().find(|(_, _, id)| *id == key) {
+            return Some(*previous);
+        }
         if self.signals.len() == 256 {
             self.signals.pop_front();
         }
-        self.signals.push_back(signal);
+        self.signals.push_back((signal, exposure, key));
+        Some(exposure)
     }
 
     pub fn observe(&mut self, quote: Quote, now: i64) -> Features {
@@ -189,13 +295,18 @@ impl FeatureEngine {
             ]
         });
 
-        self.signals
-            .retain(|s| now >= s.received_ms && now - s.published_ms < s.event.duration_ms());
-        let mut sums = [0.; 6];
-        let mut weights = [0.; 6];
+        self.signals.retain(|(signal, _, _)| {
+            now.saturating_sub(signal.published_ms) < signal.event.duration_ms()
+        });
+        let mut sums = [[0.; ECONOMIC_CHANNELS]; ECONOMIC_SCOPES];
+        let mut weights = [[0.; ECONOMIC_CHANNELS]; ECONOMIC_SCOPES];
         let mut news_count = 0;
-        for signal in &self.signals {
-            let age = (now - signal.published_ms).max(0) as f64;
+        let mut dominant = None;
+        for (signal, exposure, key) in &self.signals {
+            if now < signal.received_ms {
+                continue;
+            }
+            let age = now.saturating_sub(signal.published_ms).max(0) as f64;
             let time_weight = 1. - age / signal.event.duration_ms() as f64;
             let weight = time_weight
                 * signal.relevance
@@ -205,18 +316,29 @@ impl FeatureEngine {
             if weight <= 0. {
                 continue;
             }
+            let scope = exposure.index();
             let mut observed = false;
             for (i, effect) in signal.event.effects.values().into_iter().enumerate() {
                 if let Some(value) = effect {
-                    sums[i] += value * weight;
-                    weights[i] += weight;
+                    sums[scope][i] += value * weight;
+                    weights[scope][i] += weight;
                     observed = true;
                 }
             }
-            news_count += usize::from(observed);
+            if observed {
+                news_count += 1;
+                if dominant.is_none_or(|(_, previous)| weight >= previous) {
+                    dominant = Some((*key, weight));
+                }
+            }
         }
-        let economics = (news_count > 0).then(|| {
-            std::array::from_fn(|i| (weights[i] > 0.).then(|| sums[i] / weights[i].max(1.)))
+        let semantic = dominant.map(|(dominant_event, _)| SemanticContext {
+            dominant_event,
+            scopes: std::array::from_fn(|scope| {
+                std::array::from_fn(|i| {
+                    (weights[scope][i] > 0.).then(|| sums[scope][i] / weights[scope][i].max(1.))
+                })
+            }),
         });
 
         Features {
@@ -227,7 +349,7 @@ impl FeatureEngine {
             open_interest: interest.map(|(i, _)| i.quantity),
             open_interest_change_pct: interest.and_then(|(_, change)| change),
             news_count,
-            context: Context { market, economics },
+            context: Context { market, semantic },
         }
     }
 }
@@ -235,6 +357,74 @@ impl FeatureEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::market::{Book, Mark};
+    use serde_json::json;
+
+    #[test]
+    fn asset_aggregation_uses_configured_entities_and_separates_exposures() -> anyhow::Result<()> {
+        let config = Config::parse(include_str!("../config.toml"))?;
+        let mut engine = FeatureEngine::new(&config);
+        let now = 100_000;
+        let event = |id, entity, kind, demand| {
+            serde_json::from_value::<Signal>(json!({
+                "id": id, "source": "fixture", "published_ms": now, "received_ms": now,
+                "relevance": 1., "novelty": 1., "model": "fixture", "embedding_model": "fixture",
+                "event": {
+                    "event": kind, "affected_entity": entity, "severity": 1., "uncertainty": 0.,
+                    "expected_duration_hours": 1.,
+                    "effects": {"customer_demand": demand, "production_capacity": "unknown",
+                        "production_costs": "unknown", "market_liquidity": "unknown",
+                        "financing_costs": "unknown", "available_supply": "unknown",
+                        "regulatory_risk": "increase"}
+                }
+            }))
+        };
+        assert_eq!(
+            engine.add_signal(event("1", "Unrelated company", "corporate", "decrease")?),
+            None
+        );
+        assert_eq!(
+            engine.add_signal(event("2", "Federal Reserve", "corporate", "decrease")?),
+            None
+        );
+        assert_eq!(
+            engine.add_signal(event("3", "BTC-USDT", "demand_shift", "increase")?),
+            Some(Exposure::Instrument)
+        );
+        assert_eq!(
+            engine.add_signal(event("4", "U.S. economy", "macro_release", "decrease")?),
+            Some(Exposure::Macroeconomy)
+        );
+        assert_eq!(
+            engine.add_signal(event("3", "Bitcoin", "demand_shift", "decrease")?),
+            Some(Exposure::Instrument)
+        );
+        let quote = Quote {
+            book: Book {
+                bid: 100.,
+                ask: 101.,
+                bid_qty: 1.,
+                ask_qty: 1.,
+                ts: now,
+                recv: now,
+            },
+            mark: Mark {
+                price: 100.,
+                rate: 0.,
+                next: 0,
+                ts: now,
+                recv: now,
+            },
+        };
+        let features = engine.observe(quote, now);
+        assert_eq!(features.news_count, 2);
+        let semantic = features.context.semantic.unwrap();
+        assert_eq!(semantic.scopes[0][0], Some(1.));
+        assert_eq!(semantic.scopes[1][0], None);
+        assert_eq!(semantic.scopes[2][0], Some(-1.));
+        assert_eq!(semantic.scopes[0][7], Some(1.));
+        Ok(())
+    }
 
     #[test]
     fn indicators_use_trade_volume_and_exclude_latest_bar_from_levels() {

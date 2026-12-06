@@ -1,6 +1,6 @@
 //! Forecasts and candidate outcomes are learned from the same completed market paths.
 use crate::{
-    analysis::Context,
+    analysis::{Context, SemanticContext},
     config::Config,
     market::Quote,
     paper::{Outcome, Plan, Side, Trade},
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const HISTORY_LIMIT: usize = 512;
+const SEMANTIC_HISTORY_LIMIT: usize = 4096;
 const PATH_STEPS: usize = 4;
 const MATCH_DISTANCE: f64 = 0.55;
 const MIN_CALIBRATION_ERRORS: usize = 20;
@@ -56,11 +57,16 @@ fn market_distance(a: [Option<f64>; 6], b: [Option<f64>; 6]) -> f64 {
     (d[0] + d[1] + (d[2] + d[3]) / 2. + (d[4] + d[5]) / 2.) / 4.
 }
 
-fn economic_distance(a: [Option<f64>; 6], b: [Option<f64>; 6]) -> Option<f64> {
+fn economic_distance(a: SemanticContext, b: SemanticContext) -> Option<f64> {
     let mut total = 0.;
     let mut compared = 0;
     let mut overlap = false;
-    for (x, y) in a.into_iter().zip(b) {
+    for (x, y) in a
+        .scopes
+        .into_iter()
+        .flatten()
+        .zip(b.scopes.into_iter().flatten())
+    {
         if x.is_some() || y.is_some() {
             total += effect_distance(x, y);
             compared += 1;
@@ -73,10 +79,10 @@ fn economic_distance(a: [Option<f64>; 6], b: [Option<f64>; 6]) -> Option<f64> {
 fn distance(mode: Mode, a: Context, b: Context) -> Option<f64> {
     match mode {
         Mode::Technical => Some(market_distance(a.market?, b.market?)),
-        Mode::Semantic => economic_distance(a.economics?, b.economics?),
+        Mode::Semantic => economic_distance(a.semantic?, b.semantic?),
         Mode::Combined => {
             let technical = market_distance(a.market?, b.market?);
-            match (a.economics, b.economics) {
+            match (a.semantic, b.semantic) {
                 (Some(left), Some(right)) => {
                     let economic = economic_distance(left, right)?;
                     (technical <= MATCH_DISTANCE && economic <= MATCH_DISTANCE)
@@ -223,7 +229,7 @@ struct CandidateOutcome {
 
 type Path = [f64; PATH_STEPS];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Observation {
     context: Context,
     path: Path,
@@ -418,6 +424,7 @@ struct Baseline {
 #[derive(Default)]
 pub struct Model {
     history: VecDeque<Observation>,
+    semantic_history: VecDeque<Observation>,
     sampling: Option<Sampling>,
     last_sample: i64,
     pub completed: u64,
@@ -432,6 +439,8 @@ pub struct Model {
 #[derive(Deserialize, Serialize)]
 pub struct ModelCheckpoint {
     history: VecDeque<Observation>,
+    #[serde(default)]
+    semantic_history: Option<VecDeque<Observation>>,
     last_sample: i64,
     completed: u64,
     rejected: u64,
@@ -471,6 +480,7 @@ impl Model {
     pub fn into_checkpoint(self) -> ModelCheckpoint {
         ModelCheckpoint {
             history: self.history,
+            semantic_history: Some(self.semantic_history),
             last_sample: self.last_sample,
             completed: self.completed,
             rejected: self.rejected,
@@ -482,7 +492,7 @@ impl Model {
         }
     }
 
-    pub fn resume(saved: ModelCheckpoint, config: &Config) -> Result<Self> {
+    pub fn resume(mut saved: ModelCheckpoint, config: &Config) -> Result<Self> {
         let planned = candidate_plans(config).count();
         ensure!(
             saved.history.len() <= HISTORY_LIMIT
@@ -497,28 +507,71 @@ impl Model {
                 .all(|window| window.misses.len() <= CALIBRATION_WINDOW),
             "checkpoint interval calibration exceeds the rolling window"
         );
-        // Earlier checkpoints did not score the common zero-drift reference.
-        let paired_scores = if saved.baseline.is_some() {
-            saved.paired_scores
-        } else {
-            [Scores::default(); 3]
-        };
+        let mut baseline = saved.baseline.take().unwrap_or_default();
+        let scoped_history = saved.semantic_history.is_some();
+        let semantic_history = saved.semantic_history.unwrap_or_default();
+        let mut ids = std::collections::BTreeSet::new();
+        ensure!(
+            semantic_history.len() <= SEMANTIC_HISTORY_LIMIT
+                && semantic_history.iter().all(|o| o.outcomes.len() == planned
+                    && o.context
+                        .semantic
+                        .is_some_and(|s| ids.insert(s.dominant_event))),
+            "invalid semantic history in checkpoint"
+        );
+        if !scoped_history {
+            // Previous semantic forecasts used an unscoped aggregate with no event identity.
+            for mode in [Mode::Semantic, Mode::Combined] {
+                saved.scores[mode.index()] = Scores::default();
+                saved.calibration[mode.index()] = CalibrationWindow::default();
+            }
+            saved.paired_scores = [Scores::default(); 3];
+            baseline.paired = Scores::default();
+        }
         Ok(Self {
             history: saved.history,
+            semantic_history,
             last_sample: saved.last_sample,
             completed: saved.completed,
             rejected: saved.rejected,
             discarded: saved.discarded,
             scores: saved.scores,
-            paired_scores,
+            paired_scores: saved.paired_scores,
             calibration: saved.calibration,
-            baseline: saved.baseline.unwrap_or_default(),
+            baseline,
             sampling: None,
         })
     }
 
     pub fn observations(&self) -> usize {
         self.history.len()
+    }
+
+    pub fn semantic_observations(&self) -> usize {
+        self.semantic_history.len()
+    }
+
+    fn has_semantic_example(&self, key: u64) -> bool {
+        self.semantic_history.iter().any(|o| {
+            o.context
+                .semantic
+                .is_some_and(|profile| profile.dominant_event == key)
+        })
+    }
+
+    fn store(&mut self, observation: Observation) {
+        if let Some(profile) = observation.context.semantic {
+            if !self.has_semantic_example(profile.dominant_event) {
+                if self.semantic_history.len() == SEMANTIC_HISTORY_LIMIT {
+                    self.semantic_history.pop_front();
+                }
+                self.semantic_history.push_back(observation.clone());
+            }
+        }
+        if self.history.len() == HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(observation);
     }
 
     pub fn pending(&self) -> usize {
@@ -573,10 +626,20 @@ impl Model {
     }
 
     fn comparable(&self, mode: Mode, context: Context, min_samples: u64) -> Vec<&Observation> {
-        let mut ranked: Vec<_> = self
-            .history
+        let semantic = context.semantic.filter(|_| mode != Mode::Technical);
+        let history = if semantic.is_some() {
+            &self.semantic_history
+        } else {
+            &self.history
+        };
+        let mut ranked: Vec<_> = history
             .iter()
             .rev()
+            .filter(|case| {
+                semantic.is_none()
+                    || semantic.map(|s| s.dominant_event)
+                        != case.context.semantic.map(|s| s.dominant_event)
+            })
             .filter_map(|case| {
                 distance(mode, context, case.context)
                     .filter(|d| *d <= MATCH_DISTANCE)
@@ -594,11 +657,17 @@ impl Model {
     pub fn maybe_sample(&mut self, context: Context, q: Quote, now: i64, c: &Config) {
         if self.sampling.is_some()
             || now - self.last_sample < c.sample_interval_secs * 1000
-            || (context.market.is_none() && context.economics.is_none())
+            || (context.market.is_none() && context.semantic.is_none())
         {
             return;
         }
+        let repeat_event = context
+            .semantic
+            .is_some_and(|profile| self.has_semantic_example(profile.dominant_event));
         let predictions = Mode::ALL.map(|mode| {
+            if mode != Mode::Technical && repeat_event {
+                return None;
+            }
             let cases = self.comparable(mode, context, c.min_samples);
             (cases.len() >= c.min_samples as usize)
                 .then(|| self.forecast(mode, &cases, c).prediction())
@@ -689,10 +758,7 @@ impl Model {
             .collect();
         self.rejected += outcomes.iter().filter(|o| o.is_none()).count() as u64;
         self.completed += 1;
-        if self.history.len() == HISTORY_LIMIT {
-            self.history.pop_front();
-        }
-        self.history.push_back(Observation {
+        self.store(Observation {
             context: sample.context,
             path: sample.path,
             outcomes,
@@ -718,6 +784,8 @@ impl Model {
         if cases.len() < c.min_samples as usize {
             if distance(mode, context, context).is_none() {
                 result.reason = "waiting for input for this model";
+            } else if mode != Mode::Technical && context.semantic.is_some() {
+                result.reason = "insufficient distinct comparable events";
             }
             return result;
         }
@@ -850,6 +918,7 @@ mod tests {
         let mut old = serde_json::to_value(model.into_checkpoint())?;
         old.as_object_mut().unwrap().remove("baseline");
         old.as_object_mut().unwrap().remove("calibration");
+        old.as_object_mut().unwrap().remove("semantic_history");
         let restored = Model::resume(serde_json::from_value(old)?, &cfg)?;
         assert_eq!(restored.evaluation()[0].all.count, 7);
         assert_eq!(restored.evaluation()[0].paired.count, 0);
@@ -877,10 +946,16 @@ mod tests {
         }
     }
 
-    fn context(market: f64, effect: f64) -> Context {
+    fn context(market: f64, effect: f64, event: u64) -> Context {
+        let mut scopes =
+            [[None; crate::economics::ECONOMIC_CHANNELS]; crate::analysis::ECONOMIC_SCOPES];
+        scopes[0][0] = Some(effect);
         Context {
             market: Some([Some(market); 6]),
-            economics: Some([Some(effect), None, None, None, None, None]),
+            semantic: Some(SemanticContext {
+                scopes,
+                dominant_event: event,
+            }),
         }
     }
 
@@ -890,12 +965,12 @@ mod tests {
         c.min_samples = 2;
         let mut model = Model::default();
         for (case, bps, winner) in [
-            (context(1., -1.), 8., Side::Long),
-            (context(1., -1.), 10., Side::Long),
-            (context(-1., 1.), -8., Side::Short),
-            (context(-1., 1.), -10., Side::Short),
+            (context(1., -1., 1), 8., Side::Long),
+            (context(1., -1., 2), 10., Side::Long),
+            (context(-1., 1., 3), -8., Side::Short),
+            (context(-1., 1., 4), -10., Side::Short),
         ] {
-            model.history.push_back(Observation {
+            model.store(Observation {
                 context: case,
                 path: [bps / 4., bps / 2., bps * 0.75, bps],
                 outcomes: candidate_plans(&c)
@@ -908,7 +983,7 @@ mod tests {
                     .collect(),
             });
         }
-        let query = context(1., 1.);
+        let query = context(1., 1., 5);
         let quote = quote(100., 1_000_000);
         let tech = model.assess(Mode::Technical, query, quote, 1000., &c);
         let semantic = model.assess(Mode::Semantic, query, quote, 1000., &c);
@@ -923,7 +998,7 @@ mod tests {
             Mode::Combined,
             Context {
                 market: query.market,
-                economics: None,
+                semantic: None,
             },
             quote,
             1000.,
@@ -942,10 +1017,14 @@ mod tests {
         c.sample_interval_secs = 10;
         c.latency_ms = 0;
         let mut model = Model::default();
-        let features = context(0.5, 0.8);
         for sample in 0..3 {
             let start = 1_000_000 + 10_000 * sample;
-            model.maybe_sample(features, quote(100., start), start, &c);
+            model.maybe_sample(
+                context(0.5, 0.8, sample as u64 + 1),
+                quote(100., start),
+                start,
+                &c,
+            );
             assert_eq!(model.completed, sample as u64);
             for step in 1..=4 {
                 let ts = start + step * 2000;
@@ -972,11 +1051,47 @@ mod tests {
         c.horizon_secs = 8;
         let mut model = Model::default();
         let start = 1_000_000;
-        model.maybe_sample(context(0., 0.7), quote(100., start), start, &c);
+        model.maybe_sample(context(0., 0.7, 42), quote(100., start), start, &c);
         model.advance(quote(101., start + 4000), start + 4000, &c);
         assert_eq!(model.discarded, 1);
         assert_eq!(model.observations(), 0);
         assert_eq!(model.pending(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_event_counts_once_and_current_event_is_held_out() -> Result<()> {
+        let c = Config::parse(include_str!("../config.toml"))?;
+        let mut model = Model::default();
+        let n = candidate_plans(&c).count();
+        let example = |context, ret| Observation {
+            context,
+            path: [ret; PATH_STEPS],
+            outcomes: vec![None; n],
+        };
+        let earlier = context(0., 0.8, 41);
+        let current = context(0., 0.8, 42);
+        model.store(example(earlier, 10.));
+        model.store(example(current, 20.));
+        for _ in 0..HISTORY_LIMIT {
+            model.store(example(current, 30.));
+        }
+        assert_eq!(model.semantic_observations(), 2);
+        assert_eq!(model.observations(), HISTORY_LIMIT);
+        for mode in [Mode::Semantic, Mode::Combined] {
+            let neighbors = model.comparable(mode, current, 2);
+            assert_eq!(neighbors.len(), 1);
+            assert_eq!(neighbors[0].path[0], 10.);
+        }
+        let restored = Model::resume(
+            serde_json::from_str(&serde_json::to_string(&model.into_checkpoint())?)?,
+            &c,
+        )?;
+        assert_eq!(restored.semantic_observations(), 2);
+        assert_eq!(
+            restored.comparable(Mode::Semantic, current, 2)[0].path[0],
+            10.
+        );
         Ok(())
     }
 }

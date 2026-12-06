@@ -462,7 +462,7 @@ mod tests {
         experiment.model.maybe_sample(
             analysis::Context {
                 market: Some([Some(0.); 6]),
-                economics: None,
+                semantic: None,
             },
             quote,
             now,

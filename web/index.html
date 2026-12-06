@@ -1,6 +1,6 @@
 <!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SHE · Paper Research</title><style>
 :root{color-scheme:dark;--bg:#0b1118;--panel:#131c26;--border:#253241;--fg:#e9eef5;--muted:#91a3b8;--green:#73d6b0;--red:#ff9391;--blue:#8ebdff}*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:1450px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap;margin-bottom:24px}h1{font-size:26px;margin:0 0 4px;letter-spacing:-.7px}h2{font-size:16px;margin:0 0 14px}small,.muted{color:var(--muted)}.badge{border:1px solid var(--border);padding:7px 12px;border-radius:20px;font-size:12px;letter-spacing:.7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.panel,.metric{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px}.metric strong{display:block;font-size:24px;margin-top:8px;font-variant-numeric:tabular-nums}.green{color:var(--green)}.red{color:var(--red)}section{margin-top:16px}.split{display:grid;grid-template-columns:2fr 1fr;gap:12px}.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:right;padding:12px 9px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums}th{font-size:11px;color:var(--muted);font-weight:500}th:first-child,td:first-child,th:last-child,td:last-child{text-align:left}td:last-child{font-size:12px;color:var(--muted)}tr:last-child td{border-bottom:0}canvas{width:100%;height:280px;display:block}.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:12px}.signal{font-size:13px;line-height:1.75;overflow-wrap:anywhere;white-space:pre-line}.split>*{min-width:0}footer{margin-top:20px;color:var(--muted);line-height:1.5;font-size:12px}@media(max-width:850px){.split{grid-template-columns:1fr}main{padding:20px 12px}}
-</style></head><body><main><header><div><h1>Semantic Leverage Engine</h1><small>Research terminal · v0.2 · Live market / simulated execution</small></div><div class="badge" id="status">PAPER ONLY · CONNECTING</div></header>
+</style></head><body><main><header><div><h1>Semantic Leverage Engine</h1><small>Research terminal · v0.3 · Live market / simulated execution</small></div><div class="badge" id="status">PAPER ONLY · CONNECTING</div></header>
 <div class="grid"><div class="metric"><small>Mark price · <span id="symbol">—</span></small><strong id="price">—</strong></div><div class="metric"><small>Spread (bps)</small><strong id="spread">—</strong></div><div class="metric"><small>Completed market paths</small><strong id="samples">—</strong></div><div class="metric"><small>Active shadow candidates</small><strong id="pending">—</strong></div><div class="metric"><small>RSI (14)</small><strong id="rsi">—</strong></div></div>
 <section class="split"><div class="panel"><h2>Portfolio equity · USDT</h2><canvas id="chart"></canvas><div class="legend" id="legend"></div></div><div class="panel"><h2>Economic events</h2><div class="signal" id="semantic">Waiting for an event</div><hr style="border:0;border-top:1px solid var(--border)"><h2>Calibration</h2><div class="signal" id="calibration">—</div></div></section>
 <section class="panel">
@@ -34,6 +34,7 @@ function tableRows(id, rows) {
     }
 }
 const variants = ['Technical', 'Semantic', 'Combined'];
+const exposureLabels = {instrument: 'Instrument', related_market: 'Related market', macroeconomy: 'Macroeconomy'};
 function render(s) {
     const ps = s.portfolios || [], q = s.quote, f = s.features, c = s.calibration || {};
     const technical = f?.technical, signal = s.last_signal, event = signal?.event;
@@ -51,6 +52,7 @@ function render(s) {
     ];
     if (event) {
         semantic.push(`${event.event.replaceAll('_', ' ')} · ${event.affected_entity} · ${signal.source}`);
+        semantic.push(exposureLabels[s.last_signal_scope] || 'Outside configured exposure');
         semantic.push(`Severity ${num(event.severity, 2)} · Uncertainty ${num(event.uncertainty, 2)} · ${num(event.expected_duration_hours, 1)} h`);
         semantic.push(...Object.entries(event.effects).filter(([, value]) => value !== 'unknown')
             .map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`));
@@ -58,8 +60,9 @@ function render(s) {
     text('semantic', semantic.join('\n'));
     text('calibration', [
         `Paths in rolling history: ${c.observations ?? '—'}`,
+        `Distinct events with a completed path: ${c.semantic_events ?? '—'}`,
         `Discarded paths: ${c.discarded ?? '—'} · Unresolved or rejected trials: ${c.rejected ?? '—'}`,
-        `Minimum comparable paths and candidate outcomes: ${c.min_samples ?? '—'}`,
+        `Minimum comparable cases per variant: ${c.min_samples ?? '—'}`,
     ].join('\n'));
     text('indicators', f ? [
         `SMA 20 ${num(technical?.sma20)} · EMA 12 / 26 ${num(technical?.ema12)} / ${num(technical?.ema26)}`,

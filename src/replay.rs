@@ -112,7 +112,8 @@ fn replay(input: impl BufRead) -> Result<Value> {
         header.format
     );
     ensure!(
-        header.engine_version == env!("CARGO_PKG_VERSION") || header.engine_version == "0.2.0",
+        header.engine_version == env!("CARGO_PKG_VERSION")
+            || matches!(header.engine_version.as_str(), "0.2.0" | "0.2.1"),
         "recorded by engine {}, its model version is incompatible with replay",
         header.engine_version
     );
@@ -177,21 +178,28 @@ mod tests {
         let price_at = |time| 100. + (time - start) as f64 * 0.00002;
         deliver(start, Event::NewsStatus("economic test fixture".into()))?;
         let signal: Signal = serde_json::from_value(json!({
-            "id": "test-event", "source": "fixture",
+            "id": "1", "source": "fixture",
             "published_ms": start, "received_ms": start,
             "relevance": 1.0, "novelty": 1.0, "model": "fixture", "embedding_model": "fixture",
             "event": {
-                "event": "monetary_policy", "affected_entity": "fixture",
+                "event": "monetary_policy", "affected_entity": "Federal Reserve",
                 "severity": 0.8, "uncertainty": 0.15, "expected_duration_hours": 72.0,
                 "effects": {"customer_demand": "increase", "production_capacity": "unknown",
                     "production_costs": "unknown", "market_liquidity": "increase",
                     "financing_costs": "decrease", "available_supply": "unknown"}
             }
         }))?;
-        deliver(start, Event::Economic(signal))?;
         for second in 0..6000 {
             let time = start + second * 1000;
             let price = price_at(time);
+            if second % 65 == 0 {
+                let mut next = signal.clone();
+                next.id = format!("{:x}", second / 65 + 1);
+                next.published_ms = time;
+                next.received_ms = time;
+                deliver(time, Event::Economic(next))?;
+            }
+
             if second % 60 == 0 {
                 let latest_close = time - 1001;
                 let candles = (0..40)

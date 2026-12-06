@@ -109,6 +109,10 @@ pub async fn run(c: NewsConfig, symbol: String, tx: mpsc::Sender<NewsEvent>) {
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
+        .user_agent(concat!(
+            "SemanticLeverageEngine/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {
@@ -127,6 +131,7 @@ pub async fn run(c: NewsConfig, symbol: String, tx: mpsc::Sender<NewsEvent>) {
         for url in &c.feeds {
             let response = match client
                 .get(url)
+                .timeout(Duration::from_secs(12))
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())

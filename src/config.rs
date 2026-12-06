@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::{collections::BTreeMap, net::SocketAddr};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +51,16 @@ pub struct NewsConfig {
     pub embedding_min_similarity: f64,
     #[serde(default)]
     pub topics: Vec<String>,
+    #[serde(default)]
+    pub exposures: BTreeMap<String, NewsExposure>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewsExposure {
+    pub instrument: Vec<String>,
+    pub related_market: Vec<String>,
+    pub macroeconomy: Vec<String>,
 }
 fn default_market_rest() -> String {
     "https://fapi.binance.com".into()
@@ -169,6 +179,22 @@ impl Config {
                     .any(|topic| topic.trim().is_empty() || topic.len() > 400)
             {
                 bail!("invalid news embedding settings");
+            }
+            if self.news.exposures.iter().any(|(symbol, exposure)| {
+                symbol.is_empty()
+                    || !symbol
+                        .bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                    || [
+                        &exposure.instrument,
+                        &exposure.related_market,
+                        &exposure.macroeconomy,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| !name.chars().any(char::is_alphanumeric))
+            }) {
+                bail!("invalid asset symbol or entity name in news.exposures");
             }
         }
         Ok(())

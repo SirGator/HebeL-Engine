@@ -1,5 +1,5 @@
 use crate::{
-    analysis::{FeatureEngine, Features},
+    analysis::{Exposure, FeatureEngine, Features},
     audit::Audit,
     config::Config,
     market::{Book, Kind, Mark, MarketEvent, Quote},
@@ -44,10 +44,12 @@ pub struct Engine {
     fresh: bool,
     news_status: String,
     last_signal: Option<Signal>,
+    last_signal_scope: Option<Exposure>,
 }
 
 impl Engine {
     pub fn new(config: Config, experiment: Experiment, audit: Audit) -> Self {
+        let feature_engine = FeatureEngine::new(&config);
         let news_status = if config.news.enabled {
             "waiting for fresh news"
         } else {
@@ -59,7 +61,7 @@ impl Engine {
             audit,
             book: None,
             mark: None,
-            feature_engine: FeatureEngine::default(),
+            feature_engine,
             features: None,
             assessments: Vec::new(),
             now: 0,
@@ -68,6 +70,7 @@ impl Engine {
             fresh: false,
             news_status: news_status.into(),
             last_signal: None,
+            last_signal_scope: None,
         }
     }
 
@@ -104,7 +107,7 @@ impl Engine {
             },
             Event::Economic(signal) => {
                 self.audit.write("economic_event", &signal)?;
-                self.feature_engine.add_signal(signal.clone());
+                self.last_signal_scope = self.feature_engine.add_signal(signal.clone());
                 self.last_signal = Some(signal);
             }
             Event::NewsStatus(status) => self.news_status = status,
@@ -166,10 +169,12 @@ impl Engine {
         let Experiment { portfolios, model } = &self.experiment;
         json!({
             "paper_only":true, "symbol":self.config.symbol, "unit":"USDT", "timestamp_ms":self.now, "fresh":self.fresh,
-            "quote":self.quote(), "features":self.features, "news_status":self.news_status, "last_signal":self.last_signal,
+            "quote":self.quote(), "features":self.features, "news_status":self.news_status,
+            "last_signal":self.last_signal, "last_signal_scope":self.last_signal_scope,
             "calibration":{
                 "completed":model.completed, "rejected":model.rejected, "discarded":model.discarded,
-                "pending":model.pending(), "observations":model.observations(), "min_samples":self.config.min_samples,
+                "pending":model.pending(), "observations":model.observations(),
+                "semantic_events":model.semantic_observations(), "min_samples":self.config.min_samples,
             },
             "assessments":self.assessments, "evaluation":model.evaluation(),
             "baseline_evaluation":model.baseline_evaluation(), "portfolios":portfolios,
