@@ -78,6 +78,10 @@ impl Engine {
         self.now
     }
 
+    pub fn into_model(self) -> crate::model::Model {
+        self.experiment.model
+    }
+
     fn quote(&self) -> Option<Quote> {
         self.book
             .zip(self.mark)
@@ -99,7 +103,15 @@ impl Engine {
                     self.mark = Some(value);
                     market_changed = true;
                 }
-                MarketEvent::Book(_) | MarketEvent::Mark(_) => {}
+                MarketEvent::Quote(value)
+                    if self.book.is_none_or(|old| value.book.ts >= old.ts)
+                        && self.mark.is_none_or(|old| value.mark.ts >= old.ts) =>
+                {
+                    self.book = Some(value.book);
+                    self.mark = Some(value.mark);
+                    market_changed = true;
+                }
+                MarketEvent::Book(_) | MarketEvent::Mark(_) | MarketEvent::Quote(_) => {}
                 MarketEvent::Down(Kind::Book) => self.book = None,
                 MarketEvent::Down(Kind::Mark) => self.mark = None,
                 MarketEvent::Candles(candles) => self.feature_engine.set_candles(&candles),
@@ -168,7 +180,7 @@ impl Engine {
     pub fn snapshot(&self) -> Value {
         let Experiment { portfolios, model } = &self.experiment;
         json!({
-            "paper_only":true, "symbol":self.config.symbol, "unit":"USDT", "timestamp_ms":self.now, "fresh":self.fresh,
+            "paper_only":true, "exchange":self.config.exchange, "symbol":self.config.symbol, "unit":"USDT", "timestamp_ms":self.now, "fresh":self.fresh,
             "quote":self.quote(), "features":self.features, "news_status":self.news_status,
             "last_signal":self.last_signal, "last_signal_scope":self.last_signal_scope,
             "calibration":{

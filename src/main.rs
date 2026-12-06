@@ -4,16 +4,25 @@ mod checkpoint;
 mod config;
 mod economics;
 mod engine;
+mod exchange;
+mod feeds;
 mod market;
 mod model;
 mod news;
 mod paper;
 mod replay;
+mod research;
 
 use analysis::Features;
 use anyhow::{ensure, Context, Result};
-use axum::{extract::State, response::Html, routing::get, Json, Router};
-use config::Config;
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::Html,
+    routing::{get, post},
+    Json, Router,
+};
+use config::{Config, Exchange};
 use engine::{Engine, Event};
 use market::{now_ms, Kind, MarketEvent, Quote};
 use model::{Assessment, Choice, Mode, Model};
@@ -21,8 +30,16 @@ use news::NewsEvent;
 use paper::{Outcome, Trade};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, RwLock};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch, RwLock, Semaphore},
+    task::JoinSet,
+};
 
 #[derive(Deserialize, Serialize)]
 struct Portfolio {
@@ -244,12 +261,148 @@ impl Experiment {
     }
 }
 
-type Shared = Arc<RwLock<Value>>;
+type Shared = Arc<RwLock<RunStatus>>;
+
+struct RunStatus {
+    snapshot: Value,
+    feed_health: watch::Receiver<Vec<feeds::FeedHealth>>,
+    training: Option<replay::TrainingInfo>,
+    session: String,
+}
+
+struct SwitchRun {
+    selection: exchange::Selection,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Clone)]
+struct DashboardState {
+    engine: Shared,
+    checks: Arc<Semaphore>,
+    client: reqwest::Client,
+    switches: mpsc::Sender<SwitchRun>,
+    stale_ms: i64,
+    port: u16,
+    research: Arc<research::Research>,
+}
+
 async fn dashboard() -> Html<&'static str> {
     Html(include_str!("../web/index.html"))
 }
-async fn status(State(s): State<Shared>) -> Json<Value> {
-    Json(s.read().await.clone())
+
+async fn styles() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/dashboard.css"),
+    )
+}
+
+async fn workspace_script() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/workspace.js"),
+    )
+}
+
+async fn status(State(state): State<DashboardState>) -> Json<Value> {
+    let run = state.engine.read().await;
+    let mut snapshot = run.snapshot.clone();
+    snapshot["news_feeds"] = json!(&*run.feed_health.borrow());
+    snapshot["warm_start"] = json!(run.training);
+    snapshot["session"] = json!(run.session);
+    Json(snapshot)
+}
+
+type ApiError = (StatusCode, Json<Value>);
+type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+fn api_error(status: StatusCode, message: impl ToString) -> ApiError {
+    (status, Json(json!({ "error": message.to_string() })))
+}
+
+fn loopback_origin(headers: &HeaderMap, port: u16) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    origin
+        .to_str()
+        .ok()
+        .and_then(|origin| reqwest::Url::parse(origin).ok())
+        .is_some_and(|url| {
+            url.scheme() == "http"
+                && url.port_or_known_default() == Some(port)
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        })
+}
+
+async fn check_selection(
+    state: &DashboardState,
+    headers: &HeaderMap,
+    selection: exchange::Selection,
+) -> std::result::Result<(exchange::Selection, Quote), ApiError> {
+    if !loopback_origin(headers, state.port) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Open the local dashboard to change the exchange.",
+        ));
+    }
+    let selection = selection
+        .normalize()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let _permit = state.checks.try_acquire().map_err(|_| {
+        api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "A connection check is already running.",
+        )
+    })?;
+    let quote = exchange::check(&state.client, &selection, state.stale_ms).await.map_err(|error| {
+        eprintln!("{:?} {} connection check: {error:#}", selection.exchange, selection.symbol);
+        api_error(StatusCode::BAD_GATEWAY, "The exchange did not return fresh data for this USDT perpetual. Check the symbol and exchange availability.")
+    })?;
+    Ok((selection, quote))
+}
+
+async fn check_exchange(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(selection): Json<exchange::Selection>,
+) -> ApiResult {
+    let (selection, quote) = check_selection(&state, &headers, selection).await?;
+    Ok(Json(
+        json!({"exchange": selection.exchange, "symbol": selection.symbol, "quote": quote}),
+    ))
+}
+
+async fn switch_exchange(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(selection): Json<exchange::Selection>,
+) -> ApiResult {
+    let (selection, _) = check_selection(&state, &headers, selection).await?;
+    let (reply, result) = oneshot::channel();
+    state
+        .switches
+        .try_send(SwitchRun { selection, reply })
+        .map_err(|_| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The paper engine is busy or stopping.",
+            )
+        })?;
+    match result.await {
+        Ok(Ok(started)) => Ok(Json(started)),
+        Ok(Err(error)) => {
+            eprintln!("start paper run: {error:#}");
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The paper run could not be saved or started. See the server log for details.",
+            ))
+        }
+        Err(_) => Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The paper engine is stopping.",
+        )),
+    }
 }
 
 async fn shutdown_signal() -> std::io::Result<()> {
@@ -266,39 +419,218 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-async fn run_live(
-    mut engine: Engine,
-    shared: Shared,
-    mut market_rx: mpsc::Receiver<MarketEvent>,
-    mut news_rx: mpsc::Receiver<NewsEvent>,
-    mut recorder: Option<replay::Recorder>,
-) -> Result<Experiment> {
-    let mut ticker = tokio::time::interval(Duration::from_millis(250));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-    loop {
-        let event = tokio::select! {
-            result = &mut shutdown => {
-                result.context("listen for shutdown signal")?;
-                let experiment = engine.suspend()?;
-                if let Some(recorder) = recorder {
-                    recorder.finish()?.get_ref().sync_all()?;
-                }
-                return Ok(experiment);
+struct RunSetup {
+    configuration: String,
+    config: Config,
+    experiment: Experiment,
+    training: Option<replay::TrainingSeed>,
+    resumed_from: Option<PathBuf>,
+}
+
+struct LiveRun {
+    engine: Engine,
+    setup_config: String,
+    directory: PathBuf,
+    session: String,
+    feed_health: watch::Receiver<Vec<feeds::FeedHealth>>,
+    training: Option<replay::TrainingInfo>,
+    market_rx: mpsc::Receiver<MarketEvent>,
+    news_rx: mpsc::Receiver<NewsEvent>,
+    recorder: Option<replay::Recorder>,
+    workers: JoinSet<()>,
+}
+
+impl LiveRun {
+    fn new(
+        root: &Path,
+        sequence: u64,
+        setup: RunSetup,
+        record: bool,
+        client: &reqwest::Client,
+    ) -> Result<Self> {
+        let RunSetup {
+            configuration,
+            config,
+            experiment,
+            training,
+            resumed_from,
+        } = setup;
+        let session = format!(
+            "{}-{}-{sequence}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+            std::process::id()
+        );
+        let directory = root.join(&session);
+        let mut audit = audit::Audit::new(&directory)?;
+        std::fs::write(directory.join("config.toml"), &configuration)?;
+        let recorder = record
+            .then(|| replay::Recorder::open(&directory, &configuration, training.as_ref()))
+            .transpose()?;
+        let training = training.map(|seed| seed.info);
+        audit.write(
+            "session",
+            &json!({
+                "symbol": config.symbol,
+                "exchange": config.exchange,
+                "paper_only": true,
+                "model_version": env!("CARGO_PKG_VERSION"),
+                "recording": record,
+                "resumed_from": resumed_from.as_ref().map(|run| run.to_string_lossy()),
+                "warm_start": training,
+            }),
+        )?;
+
+        let (market_tx, market_rx) = mpsc::channel(4096);
+        let (news_tx, news_rx) = mpsc::channel(32);
+        let (health_tx, feed_health) = watch::channel(Vec::new());
+        let mut workers = JoinSet::new();
+        let symbol = config.symbol.to_ascii_uppercase();
+        match config.exchange {
+            Exchange::Binance => {
+                let stream_symbol = symbol.to_ascii_lowercase();
+                workers.spawn(market::run(
+                    config.book_ws.replace("{symbol}", &stream_symbol),
+                    Kind::Book,
+                    market_tx.clone(),
+                ));
+                workers.spawn(market::run(
+                    config.mark_ws.replace("{symbol}", &stream_symbol),
+                    Kind::Mark,
+                    market_tx.clone(),
+                ));
+                workers.spawn(market::run_statistics(
+                    config.market_rest_url.clone(),
+                    symbol,
+                    market_tx,
+                ));
             }
-            event = market_rx.recv() => Event::Market(event.context("market workers terminated")?),
-            Some(event) = news_rx.recv() => Event::from(event),
-            _ = ticker.tick() => Event::Tick,
-        };
-        let now = now_ms().max(engine.clock());
-        if let Some(recorder) = &mut recorder {
+            Exchange::Bybit => {
+                workers.spawn(exchange::run_bybit_quotes(
+                    client.clone(),
+                    symbol.clone(),
+                    config.stale_ms,
+                    market_tx.clone(),
+                ));
+                workers.spawn(exchange::run_bybit_candles(
+                    client.clone(),
+                    symbol,
+                    market_tx,
+                ));
+            }
+        }
+        workers.spawn(news::run(
+            config.news.clone(),
+            config.symbol.clone(),
+            news_tx,
+            health_tx,
+        ));
+
+        let engine = Engine::new(config, experiment, audit);
+        Ok(Self {
+            engine,
+            setup_config: configuration,
+            directory,
+            session,
+            feed_health,
+            training,
+            market_rx,
+            news_rx,
+            recorder,
+            workers,
+        })
+    }
+
+    fn dashboard_status(&self) -> RunStatus {
+        RunStatus {
+            snapshot: self.engine.snapshot(),
+            feed_health: self.feed_health.clone(),
+            training: self.training.clone(),
+            session: self.session.clone(),
+        }
+    }
+
+    fn step(&mut self, event: Event) -> Result<bool> {
+        let now = now_ms().max(self.engine.clock());
+        if let Some(recorder) = &mut self.recorder {
             recorder
                 .event(now, &event)
                 .context("record simulation input")?;
         }
-        if engine.step(now, event)? {
-            *shared.write().await = engine.snapshot();
+        self.engine.step(now, event)
+    }
+
+    async fn stop(mut self) -> Result<String> {
+        self.workers.shutdown().await;
+        let experiment = self.engine.suspend()?;
+        if let Some(recorder) = self.recorder {
+            recorder.finish()?.get_ref().sync_all()?;
+        }
+        checkpoint::Checkpoint::save(&self.directory, self.setup_config, experiment)?;
+        println!("Checkpoint saved in {}", self.directory.display());
+        Ok(self.session)
+    }
+}
+
+async fn run_live(
+    mut run: LiveRun,
+    shared: Shared,
+    mut switches: mpsc::Receiver<SwitchRun>,
+    template: Config,
+    client: reqwest::Client,
+) -> Result<()> {
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut sequence = 0;
+    loop {
+        let event = tokio::select! {
+            result = &mut shutdown => {
+                result.context("listen for shutdown signal")?;
+                run.stop().await?;
+                return Ok(());
+            }
+            request = switches.recv() => {
+                let Some(SwitchRun { selection, reply }) = request else {
+                    run.stop().await?;
+                    return Ok(());
+                };
+                sequence += 1;
+                let config = selection.apply(template.clone());
+                let exchange = config.exchange;
+                let symbol = config.symbol.clone();
+                let next = toml::to_string(&config).map_err(anyhow::Error::from).and_then(|configuration| {
+                    let experiment = Experiment::new(&config);
+                    let setup = RunSetup { configuration, config, experiment, training: None, resumed_from: None };
+                    let root = run.directory.parent().context("missing run directory parent")?;
+                    LiveRun::new(root, sequence, setup, true, &client)
+                });
+                match next {
+                    Ok(next) => {
+                        let previous = std::mem::replace(&mut run, next);
+                        let previous_session = match previous.stop().await {
+                            Ok(session) => session,
+                            Err(error) => {
+                                let _ = reply.send(Err(anyhow::anyhow!("{error:#}")));
+                                return Err(error).context("save previous paper run");
+                            }
+                        };
+                        *shared.write().await = run.dashboard_status();
+                        println!("New paper run in {}", run.directory.display());
+                        let _ = reply.send(Ok(json!({
+                            "session": run.session, "previous_session": previous_session, "exchange": exchange, "symbol": symbol
+                        })));
+                    }
+                    Err(error) => { let _ = reply.send(Err(error)); }
+                }
+                continue;
+            }
+            event = run.market_rx.recv() => Event::Market(event.context("market workers terminated")?),
+            Some(event) = run.news_rx.recv() => Event::from(event),
+            _ = ticker.tick() => Event::Tick,
+        };
+        if run.step(event)? {
+            shared.write().await.snapshot = run.engine.snapshot();
         }
     }
 }
@@ -309,101 +641,109 @@ async fn main() -> Result<()> {
     let first = args.next();
     if first.as_deref().is_some_and(|arg| arg == "--replay") {
         let input = PathBuf::from(args.next().context("--replay requires a recording path")?);
+        let training = match args.next() {
+            Some(flag) if flag == "--train" => Some(PathBuf::from(
+                args.next()
+                    .context("--train requires a training recording path")?,
+            )),
+            Some(_) => anyhow::bail!(
+                "usage: semantic-leverage-engine --replay <recording> [--train <recording>]"
+            ),
+            None => None,
+        };
         ensure!(
             args.next().is_none(),
-            "usage: semantic-leverage-engine --replay <run or replay.jsonl>"
+            "usage: semantic-leverage-engine --replay <recording> [--train <recording>]"
         );
-        return replay::print_report(&input);
+        return replay::print_report(&input, training.as_deref());
     }
     let record = first.as_deref().is_some_and(|arg| arg == "--record");
     let config_or_resume = if record { args.next() } else { first };
-    let (path, resumed_from) = match config_or_resume {
+    let (path, resumed_from, warm_from) = match config_or_resume {
         Some(flag) if flag == "--resume" => {
             let run = PathBuf::from(args.next().context("--resume requires a run directory")?);
-            (run.join("config.toml"), Some(run))
+            (run.join("config.toml"), Some(run), None)
+        }
+        Some(flag) if flag == "--warm-start" => {
+            let recording = PathBuf::from(
+                args.next()
+                    .context("--warm-start requires a training recording")?,
+            );
+            (recording.clone(), None, Some(recording))
         }
         value => (
             value.map_or_else(|| PathBuf::from("config.toml"), PathBuf::from),
+            None,
             None,
         ),
     };
     ensure!(
         args.next().is_none() && !(record && resumed_from.is_some()),
-        "usage: semantic-leverage-engine [[--record] [config.toml] | --resume <run> | --replay <recording>]"
+        "usage: semantic-leverage-engine [[--record] [config.toml | --warm-start <recording>] | --resume <run> | --replay <recording>]"
     );
-    let (configuration, c, experiment) = if let Some(run) = &resumed_from {
-        Experiment::resume(checkpoint::Checkpoint::read(run)?)?
+    let (configuration, c, experiment, training) = if let Some(run) = &resumed_from {
+        let (configuration, config, experiment) =
+            Experiment::resume(checkpoint::Checkpoint::read(run)?)?;
+        (configuration, config, experiment, None)
+    } else if let Some(recording) = &warm_from {
+        let (configuration, training) = replay::training_seed(recording)?;
+        ensure!(
+            training.info.through_ms < now_ms(),
+            "training recording ends at or after the live clock"
+        );
+        let c = Config::parse(&configuration).context("training recording configuration")?;
+        let experiment = training.experiment(&c)?;
+        (configuration, c, experiment, Some(training))
     } else {
         let configuration =
             std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let c =
             Config::parse(&configuration).with_context(|| format!("parse {}", path.display()))?;
         let experiment = Experiment::new(&c);
-        (configuration, c, experiment)
+        (configuration, c, experiment, None)
     };
     let listener = tokio::net::TcpListener::bind(c.listen)
         .await
         .with_context(|| format!("bind dashboard to {}", c.listen))?;
-    let dir = PathBuf::from("runs").join(format!(
-        "{}-{}",
-        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
-        std::process::id()
-    ));
-    let mut audit = audit::Audit::new(&dir)?;
-    std::fs::write(dir.join("config.toml"), &configuration)?;
-    let recorder = record
-        .then(|| replay::Recorder::open(&dir, &configuration))
-        .transpose()?;
-    audit.write(
-        "session",
-        &json!({
-            "symbol": c.symbol,
-            "paper_only": true,
-            "config": path.to_string_lossy(),
-            "model_version": env!("CARGO_PKG_VERSION"),
-            "recording": record,
-            "resumed_from": resumed_from.as_ref().map(|run| run.to_string_lossy()),
-        }),
-    )?;
-    let shared = Arc::new(RwLock::new(
-        json!({"paper_only":true,"fresh":false,"portfolios":[]}),
-    ));
-    let (mtx, mrx) = mpsc::channel(4096);
-    let (ntx, nrx) = mpsc::channel(32);
-    let symbol = c.symbol.to_ascii_lowercase();
-    tokio::spawn(market::run(
-        c.book_ws.replace("{symbol}", &symbol),
-        Kind::Book,
-        mtx.clone(),
-    ));
-    tokio::spawn(market::run(
-        c.mark_ws.replace("{symbol}", &symbol),
-        Kind::Mark,
-        mtx.clone(),
-    ));
-    tokio::spawn(market::run_statistics(
-        c.market_rest_url.clone(),
-        c.symbol.to_ascii_uppercase(),
-        mtx,
-    ));
-    tokio::spawn(news::run(c.news.clone(), c.symbol.clone(), ntx));
+    let local_address = listener.local_addr()?;
+    let client = exchange::client()?;
+    let setup = RunSetup {
+        configuration,
+        config: c.clone(),
+        experiment,
+        training,
+        resumed_from,
+    };
+    let run = LiveRun::new(Path::new("runs"), 0, setup, record, &client)?;
+    let shared = Arc::new(RwLock::new(run.dashboard_status()));
+    let (switches, requests) = mpsc::channel(1);
+    let dashboard_state = DashboardState {
+        engine: shared.clone(),
+        checks: Arc::new(Semaphore::new(1)),
+        client: client.clone(),
+        switches,
+        stale_ms: c.stale_ms,
+        port: local_address.port(),
+        research: Arc::new(research::Research::new(PathBuf::from("runs"))),
+    };
     let app = Router::new()
         .route("/", get(dashboard))
+        .route("/dashboard.css", get(styles))
+        .route("/workspace.js", get(workspace_script))
         .route("/api/status", get(status))
-        .with_state(shared.clone());
+        .route("/api/exchanges/check", post(check_exchange))
+        .route("/api/exchanges/start", post(switch_exchange))
+        .with_state(dashboard_state.clone())
+        .merge(research::router(dashboard_state));
     println!(
-        "PAPER ONLY | http://{} | audit: {}",
-        listener.local_addr()?,
-        dir.display()
+        "PAPER ONLY | http://{local_address} | audit: {}",
+        run.directory.display()
     );
     let server = async { axum::serve(listener, app).await.context("dashboard") };
-    let experiment = tokio::select! {
-        result = run_live(Engine::new(c, experiment, audit), shared, mrx, nrx, recorder) => result?,
-        result = server => return result,
-    };
-    checkpoint::Checkpoint::save(&dir, configuration, experiment)?;
-    println!("Checkpoint saved in {}", dir.display());
-    Ok(())
+    tokio::select! {
+        result = run_live(run, shared, requests, c, client) => result,
+        result = server => result,
+    }
 }
 
 #[cfg(test)]
@@ -411,6 +751,86 @@ mod tests {
     use super::*;
     use market::{Book, Mark};
     use paper::{Entry, Plan, Side};
+
+    #[tokio::test]
+    async fn switch_routes_new_experiment_to_its_own_checkpoint_and_recording() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "hebel-switch-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+        ));
+        let checks = async {
+            let mut config = Config::parse(include_str!("../config.toml"))?;
+            config.news.enabled = false;
+            let configuration = toml::to_string(&config)?;
+            let mut experiment = Experiment::new(&config);
+            experiment.model.completed = 19;
+            let setup = RunSetup {
+                configuration,
+                config: config.clone(),
+                experiment,
+                training: None,
+                resumed_from: None,
+            };
+            let client = exchange::client()?;
+            let first = LiveRun::new(&dir, 0, setup, true, &client)?;
+            let first_session = first.session.clone();
+            let shared = Arc::new(RwLock::new(first.dashboard_status()));
+            let (send, receive) = mpsc::channel(1);
+            let worker = tokio::spawn(run_live(first, shared.clone(), receive, config, client));
+            let (reply, result) = oneshot::channel();
+            send.send(SwitchRun {
+                selection: exchange::Selection {
+                    exchange: Exchange::Bybit,
+                    symbol: "ETHUSDT".into(),
+                },
+                reply,
+            })
+            .await?;
+            let swapped = result.await??;
+            let second_session = swapped["session"].as_str().context("missing new session")?;
+            assert_eq!(swapped["previous_session"], first_session);
+            {
+                let active = shared.read().await;
+                assert_eq!(active.snapshot["exchange"], "bybit");
+                assert_eq!(active.snapshot["symbol"], "ETHUSDT");
+                assert_eq!(active.snapshot["calibration"]["completed"], 0);
+            }
+            drop(send);
+            worker.await??;
+
+            let (_, previous_config, previous) =
+                Experiment::resume(checkpoint::Checkpoint::read(&dir.join(&first_session))?)?;
+            let (_, next_config, next) =
+                Experiment::resume(checkpoint::Checkpoint::read(&dir.join(second_session))?)?;
+            assert_eq!(previous_config.exchange, Exchange::Binance);
+            assert_eq!(previous.model.completed, 19);
+            assert_eq!(next_config.exchange, Exchange::Bybit);
+            assert_eq!(next_config.symbol, "ETHUSDT");
+            assert_eq!(next.model.completed, 0);
+            assert!(dir.join(&first_session).join("replay.jsonl").is_file());
+            assert!(dir.join(second_session).join("replay.jsonl").is_file());
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let cleanup = std::fs::remove_dir_all(&dir);
+        checks?;
+        cleanup?;
+        Ok(())
+    }
+
+    #[test]
+    fn exchange_actions_accept_the_local_dashboard_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, "http://localhost:8091".parse().unwrap());
+        assert!(loopback_origin(&headers, 8091));
+        assert!(!loopback_origin(&headers, 8090));
+        headers.insert(
+            header::ORIGIN,
+            "http://external.example:8091".parse().unwrap(),
+        );
+        assert!(!loopback_origin(&headers, 8091));
+    }
 
     #[test]
     fn clean_stop_restores_open_positions_without_filling_pending_entries() -> Result<()> {
@@ -463,6 +883,7 @@ mod tests {
             analysis::Context {
                 market: Some([Some(0.); 6]),
                 semantic: None,
+                market_regime: None,
             },
             quote,
             now,

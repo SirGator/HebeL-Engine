@@ -2,6 +2,7 @@
 use crate::{
     analysis::{Context, SemanticContext},
     config::Config,
+    economics::EventKind,
     market::Quote,
     paper::{Outcome, Plan, Side, Trade},
 };
@@ -13,6 +14,7 @@ pub const HISTORY_LIMIT: usize = 512;
 const SEMANTIC_HISTORY_LIMIT: usize = 4096;
 const PATH_STEPS: usize = 4;
 const MATCH_DISTANCE: f64 = 0.55;
+const MATCHING_REVISION: u32 = 1;
 const MIN_CALIBRATION_ERRORS: usize = 20;
 const CALIBRATION_WINDOW: usize = 128;
 
@@ -76,21 +78,45 @@ fn economic_distance(a: SemanticContext, b: SemanticContext) -> Option<f64> {
     overlap.then(|| total / compared as f64)
 }
 
-fn distance(mode: Mode, a: Context, b: Context) -> Option<f64> {
+fn category_tier<T: PartialEq>(query: Option<T>, historical: Option<T>) -> u8 {
+    match (query, historical) {
+        (None, _) => 0,
+        (Some(query), Some(historical)) if query == historical => 0,
+        (Some(_), None) => 1,
+        (Some(_), Some(_)) => 2,
+    }
+}
+
+fn event_kind(context: Context) -> Option<EventKind> {
+    context.semantic.and_then(|semantic| semantic.dominant_kind)
+}
+
+fn match_rank(mode: Mode, a: Context, b: Context, semantic_weight: f64) -> Option<(u8, f64)> {
+    let technical = || {
+        Some((
+            category_tier(a.market_regime, b.market_regime),
+            market_distance(a.market?, b.market?),
+        ))
+    };
+    let economic = || {
+        Some((
+            category_tier(event_kind(a), event_kind(b)),
+            economic_distance(a.semantic?, b.semantic?)?,
+        ))
+    };
     match mode {
-        Mode::Technical => Some(market_distance(a.market?, b.market?)),
-        Mode::Semantic => economic_distance(a.semantic?, b.semantic?),
+        Mode::Technical => technical(),
+        Mode::Semantic => economic(),
+        Mode::Combined if a.semantic.is_none() => technical(),
         Mode::Combined => {
-            let technical = market_distance(a.market?, b.market?);
-            match (a.semantic, b.semantic) {
-                (Some(left), Some(right)) => {
-                    let economic = economic_distance(left, right)?;
-                    (technical <= MATCH_DISTANCE && economic <= MATCH_DISTANCE)
-                        .then(|| (technical + economic) / 2.)
-                }
-                (None, _) => Some(technical),
-                (Some(_), None) => None,
-            }
+            let (market_tier, market_distance) = technical()?;
+            let (event_tier, event_distance) = economic()?;
+            (market_distance <= MATCH_DISTANCE && event_distance <= MATCH_DISTANCE).then(|| {
+                (
+                    market_tier + event_tier,
+                    (1. - semantic_weight) * market_distance + semantic_weight * event_distance,
+                )
+            })
         }
     }
 }
@@ -270,7 +296,7 @@ impl Quantile {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct CalibrationWindow {
     misses: VecDeque<Path>,
 }
@@ -390,9 +416,42 @@ pub struct Choice {
 }
 
 #[derive(Debug, Serialize)]
+pub struct MatchSummary {
+    pub selected: usize,
+    pub same_regime: Option<usize>,
+    pub same_event_kind: Option<usize>,
+}
+
+impl MatchSummary {
+    fn new(mode: Mode, context: Context, cases: &[&Observation]) -> Self {
+        Self {
+            selected: cases.len(),
+            same_regime: context
+                .market_regime
+                .filter(|_| mode != Mode::Semantic)
+                .map(|regime| {
+                    cases
+                        .iter()
+                        .filter(|case| case.context.market_regime == Some(regime))
+                        .count()
+                }),
+            same_event_kind: event_kind(context)
+                .filter(|_| mode != Mode::Technical)
+                .map(|kind| {
+                    cases
+                        .iter()
+                        .filter(|case| event_kind(case.context) == Some(kind))
+                        .count()
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct Assessment {
     pub mode: Mode,
     pub forecast: Option<Forecast>,
+    pub matches: MatchSummary,
     pub decision: &'static str,
     pub reason: &'static str,
     pub choice: Option<Choice>,
@@ -414,7 +473,7 @@ struct Sampling {
     baseline: Option<Prediction>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Baseline {
     calibration: CalibrationWindow,
     all: Scores,
@@ -436,8 +495,10 @@ pub struct Model {
     baseline: Baseline,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ModelCheckpoint {
+    #[serde(default)]
+    matching_revision: u32,
     history: VecDeque<Observation>,
     #[serde(default)]
     semantic_history: Option<VecDeque<Observation>>,
@@ -477,8 +538,22 @@ pub fn candidate_plans(c: &Config) -> impl Iterator<Item = Plan> + '_ {
 }
 
 impl Model {
+    pub fn warm_start(mut self) -> Self {
+        self.sampling = None;
+        self.last_sample = 0;
+        self.completed = 0;
+        self.rejected = 0;
+        self.discarded = 0;
+        self.scores = [Scores::default(); 3];
+        self.paired_scores = [Scores::default(); 3];
+        self.baseline.all = Scores::default();
+        self.baseline.paired = Scores::default();
+        self
+    }
+
     pub fn into_checkpoint(self) -> ModelCheckpoint {
         ModelCheckpoint {
+            matching_revision: MATCHING_REVISION,
             history: self.history,
             semantic_history: Some(self.semantic_history),
             last_sample: self.last_sample,
@@ -493,6 +568,10 @@ impl Model {
     }
 
     pub fn resume(mut saved: ModelCheckpoint, config: &Config) -> Result<Self> {
+        ensure!(
+            saved.matching_revision <= MATCHING_REVISION,
+            "checkpoint uses an unknown neighbor selection model"
+        );
         let planned = candidate_plans(config).count();
         ensure!(
             saved.history.len() <= HISTORY_LIMIT
@@ -526,6 +605,13 @@ impl Model {
                 saved.calibration[mode.index()] = CalibrationWindow::default();
             }
             saved.paired_scores = [Scores::default(); 3];
+            baseline.paired = Scores::default();
+        }
+        if saved.matching_revision < MATCHING_REVISION {
+            // Previous intervals and scores reflect a different neighbor selection.
+            saved.scores = [Scores::default(); 3];
+            saved.paired_scores = [Scores::default(); 3];
+            saved.calibration = std::array::from_fn(|_| CalibrationWindow::default());
             baseline.paired = Scores::default();
         }
         Ok(Self {
@@ -625,7 +711,7 @@ impl Model {
         Some(Forecast::from_paths(paths, c.horizon_secs, &self.baseline.calibration).prediction())
     }
 
-    fn comparable(&self, mode: Mode, context: Context, min_samples: u64) -> Vec<&Observation> {
+    fn comparable(&self, mode: Mode, context: Context, c: &Config) -> Vec<&Observation> {
         let semantic = context.semantic.filter(|_| mode != Mode::Technical);
         let history = if semantic.is_some() {
             &self.semantic_history
@@ -641,16 +727,19 @@ impl Model {
                         != case.context.semantic.map(|s| s.dominant_event)
             })
             .filter_map(|case| {
-                distance(mode, context, case.context)
-                    .filter(|d| *d <= MATCH_DISTANCE)
-                    .map(|d| (d, case))
+                match_rank(mode, context, case.context, c.semantic_weight)
+                    .filter(|(_, distance)| *distance <= MATCH_DISTANCE)
+                    .map(|(tier, distance)| (tier, distance, case))
             })
             .collect();
-        ranked.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        ranked.sort_by(|(at, ad, _), (bt, bd, _)| at.cmp(bt).then_with(|| ad.total_cmp(bd)));
+        let min_samples = c.min_samples as usize;
+        let tier_limit = ranked.get(min_samples - 1).map(|(tier, _, _)| *tier);
         ranked
             .into_iter()
-            .take((min_samples as usize).max(64))
-            .map(|(_, case)| case)
+            .take_while(|(tier, _, _)| tier_limit.is_none_or(|limit| *tier <= limit))
+            .take(min_samples.max(64))
+            .map(|(_, _, case)| case)
             .collect()
     }
 
@@ -668,7 +757,7 @@ impl Model {
             if mode != Mode::Technical && repeat_event {
                 return None;
             }
-            let cases = self.comparable(mode, context, c.min_samples);
+            let cases = self.comparable(mode, context, c);
             (cases.len() >= c.min_samples as usize)
                 .then(|| self.forecast(mode, &cases, c).prediction())
         });
@@ -773,16 +862,17 @@ impl Model {
         equity: f64,
         c: &Config,
     ) -> Assessment {
+        let cases = self.comparable(mode, context, c);
         let mut result = Assessment {
             mode,
             forecast: None,
+            matches: MatchSummary::new(mode, context, &cases),
             decision: "No Trade",
             reason: "insufficient comparable paths",
             choice: None,
         };
-        let cases = self.comparable(mode, context, c.min_samples);
         if cases.len() < c.min_samples as usize {
-            if distance(mode, context, context).is_none() {
+            if match_rank(mode, context, context, c.semantic_weight).is_none() {
                 result.reason = "waiting for input for this model";
             } else if mode != Mode::Technical && context.semantic.is_some() {
                 result.reason = "insufficient distinct comparable events";
@@ -903,24 +993,28 @@ mod tests {
     }
 
     #[test]
-    fn older_checkpoint_keeps_forecasts_but_starts_the_baseline_comparison_from_zero() -> Result<()>
-    {
+    fn older_checkpoint_keeps_examples_and_resets_scores_for_new_selection() -> Result<()> {
         let cfg = Config::parse(include_str!("../config.toml"))?;
         let scores = [Scores {
             n: 7,
             ..Scores::default()
         }; 3];
-        let model = Model {
+        let mut model = Model {
             scores,
             paired_scores: scores,
             ..Model::default()
         };
+        model.store(Observation {
+            context: context(0., 0.8, 41),
+            path: [1.; PATH_STEPS],
+            outcomes: vec![None; candidate_plans(&cfg).count()],
+        });
         let mut old = serde_json::to_value(model.into_checkpoint())?;
-        old.as_object_mut().unwrap().remove("baseline");
-        old.as_object_mut().unwrap().remove("calibration");
-        old.as_object_mut().unwrap().remove("semantic_history");
+        old.as_object_mut().unwrap().remove("matching_revision");
         let restored = Model::resume(serde_json::from_value(old)?, &cfg)?;
-        assert_eq!(restored.evaluation()[0].all.count, 7);
+        assert_eq!(restored.observations(), 1);
+        assert_eq!(restored.semantic_observations(), 1);
+        assert_eq!(restored.evaluation()[0].all.count, 0);
         assert_eq!(restored.evaluation()[0].paired.count, 0);
         assert_eq!(restored.baseline_evaluation().paired.count, 0);
         Ok(())
@@ -955,7 +1049,9 @@ mod tests {
             semantic: Some(SemanticContext {
                 scopes,
                 dominant_event: event,
+                dominant_kind: None,
             }),
+            market_regime: None,
         }
     }
 
@@ -999,6 +1095,7 @@ mod tests {
             Context {
                 market: query.market,
                 semantic: None,
+                market_regime: None,
             },
             quote,
             1000.,
@@ -1061,7 +1158,8 @@ mod tests {
 
     #[test]
     fn repeated_event_counts_once_and_current_event_is_held_out() -> Result<()> {
-        let c = Config::parse(include_str!("../config.toml"))?;
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.min_samples = 2;
         let mut model = Model::default();
         let n = candidate_plans(&c).count();
         let example = |context, ret| Observation {
@@ -1079,7 +1177,7 @@ mod tests {
         assert_eq!(model.semantic_observations(), 2);
         assert_eq!(model.observations(), HISTORY_LIMIT);
         for mode in [Mode::Semantic, Mode::Combined] {
-            let neighbors = model.comparable(mode, current, 2);
+            let neighbors = model.comparable(mode, current, &c);
             assert_eq!(neighbors.len(), 1);
             assert_eq!(neighbors[0].path[0], 10.);
         }
@@ -1089,9 +1187,83 @@ mod tests {
         )?;
         assert_eq!(restored.semantic_observations(), 2);
         assert_eq!(
-            restored.comparable(Mode::Semantic, current, 2)[0].path[0],
+            restored.comparable(Mode::Semantic, current, &c)[0].path[0],
             10.
         );
         Ok(())
+    }
+
+    #[test]
+    fn lookup_prefers_known_matching_context_and_uses_missing_labels_only_when_needed() -> Result<()>
+    {
+        use crate::analysis::{MarketRegime, TrendRegime, VolatilityRegime};
+
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.min_samples = 2;
+        let rising = MarketRegime {
+            trend: TrendRegime::Rising,
+            volatility: VolatilityRegime::Normal,
+        };
+        let falling = MarketRegime {
+            trend: TrendRegime::Falling,
+            volatility: VolatilityRegime::Normal,
+        };
+        let tagged = |event, signal, kind, regime| {
+            let mut view = context(signal, signal, event);
+            view.semantic.as_mut().unwrap().dominant_kind = kind;
+            view.market_regime = regime;
+            view
+        };
+        let matching = Some(EventKind::Regulation);
+        let mut model = Model::default();
+        for (view, ret) in [
+            (tagged(1, 0.5, matching, Some(rising)), 10.),
+            (tagged(2, 0.6, matching, Some(rising)), 20.),
+            (
+                tagged(3, 0., Some(EventKind::MacroRelease), Some(falling)),
+                -10.,
+            ),
+            (tagged(4, 0., None, None), 0.),
+        ] {
+            model.store(Observation {
+                context: view,
+                path: [ret; PATH_STEPS],
+                outcomes: Vec::new(),
+            });
+        }
+        let query = tagged(5, 0., matching, Some(rising));
+        for mode in Mode::ALL {
+            let cases = model.comparable(mode, query, &c);
+            assert_eq!(
+                cases.iter().map(|case| case.path[0]).collect::<Vec<_>>(),
+                [10., 20.]
+            );
+        }
+        c.min_samples = 3;
+        let cases = model.comparable(Mode::Combined, query, &c);
+        assert_eq!(
+            cases.iter().map(|case| case.path[0]).collect::<Vec<_>>(),
+            [10., 20., 0.]
+        );
+        let counts = MatchSummary::new(Mode::Combined, query, &cases);
+        assert_eq!(
+            (counts.same_regime, counts.same_event_kind),
+            (Some(2), Some(2))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fusion_weight_changes_order_within_the_same_tier() {
+        let query = context(0., 0., 1);
+        let better_market = context(0.05, 0.8, 2);
+        let better_economics = context(0.8, 0.05, 3);
+        let rank = |candidate, weight| {
+            match_rank(Mode::Combined, query, candidate, weight)
+                .unwrap()
+                .1
+        };
+        assert!(rank(better_market, 0.2) < rank(better_economics, 0.2));
+        assert!(rank(better_market, 0.8) > rank(better_economics, 0.8));
     }
 }

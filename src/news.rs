@@ -1,17 +1,16 @@
 //! Untrusted RSS data is processed in memory only. Only validated economic event features and provenance leave this module.
 use crate::{
     config::NewsConfig,
-    economics::{EconomicEvent, Extractor},
+    economics::{analyze, EconomicEvent, EmbeddingFilter, RecentEmbeddings, RelevantEmbedding},
+    feeds::{self, is_current, Article, FeedHealth},
     market::now_ms,
 };
-use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashSet, VecDeque},
-    hash::{Hash, Hasher},
-    time::Duration,
+use std::{collections::VecDeque, time::Duration};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{sleep_until, Instant},
 };
-use tokio::{sync::mpsc, time::sleep};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Signal {
@@ -24,90 +23,208 @@ pub struct Signal {
     pub novelty: f64,
     pub model: String,
     pub embedding_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<NewsTiming>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NewsTiming {
+    pub discovered_ms: i64,
+    pub embedded_ms: i64,
+    pub analysis_started_ms: i64,
 }
 #[derive(Debug)]
 pub enum NewsEvent {
     Signal(Signal),
     Status(&'static str),
 }
-fn hash(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
-}
-fn clip(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-const MAX_FEED_BYTES: usize = 8_000_000;
-const MAX_PENDING: usize = 256;
+const ARTICLE_CAPACITY: usize = 256;
+const EMBEDDED_CAPACITY: usize = 32;
+const RETRY_DELAY: Duration = Duration::from_secs(10);
 
-struct Article {
-    id: u64,
-    source: String,
-    published_ms: i64,
-    title: String,
-    summary: String,
+struct RetryQueue<T> {
+    input: mpsc::Receiver<T>,
+    retries: VecDeque<(Instant, T)>,
+    limit: usize,
 }
 
-fn append_feed_chunk(buffer: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
-    if chunk.len() > MAX_FEED_BYTES.saturating_sub(buffer.len()) {
-        bail!("RSS response exceeds size limit");
-    }
-    buffer.extend_from_slice(chunk);
-    Ok(())
-}
-
-async fn read_feed(mut response: reqwest::Response) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_FEED_BYTES as u64)
-    {
-        bail!("RSS response exceeds size limit");
-    }
-    let mut buffer = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        append_feed_chunk(&mut buffer, &chunk)?;
-    }
-    Ok(buffer)
-}
-
-fn is_current(published_ms: i64, now: i64, max_age_ms: i64) -> bool {
-    published_ms >= now.saturating_sub(max_age_ms) && published_ms <= now.saturating_add(30_000)
-}
-
-#[derive(Default)]
-struct PendingArticles {
-    articles: VecDeque<Article>,
-}
-
-impl PendingArticles {
-    fn enqueue(&mut self, article: Article) {
-        if self.articles.len() < MAX_PENDING && !self.articles.iter().any(|a| a.id == article.id) {
-            self.articles.push_back(article);
+impl<T> RetryQueue<T> {
+    fn new(input: mpsc::Receiver<T>, limit: usize) -> Self {
+        Self {
+            input,
+            retries: VecDeque::new(),
+            limit,
         }
     }
 
-    fn expire(&mut self, now: i64, max_age_ms: i64) {
-        self.articles
-            .retain(|a| is_current(a.published_ms, now, max_age_ms));
+    fn retry(&mut self, item: T) {
+        self.retries.push_back((Instant::now() + RETRY_DELAY, item));
     }
 
-    fn take_next(&mut self) -> Option<Article> {
-        self.articles.pop_front()
-    }
-
-    fn retry(&mut self, article: Article) {
-        // The article just left the queue and no producer runs while extraction is in progress.
-        self.articles.push_back(article);
+    async fn next(&mut self) -> Option<T> {
+        let Some((due, _)) = self.retries.front() else {
+            return self.input.recv().await;
+        };
+        let due = *due;
+        if self.retries.len() < self.limit && due > Instant::now() {
+            tokio::select! {
+                item = self.input.recv() => {
+                    if item.is_some() {
+                        return item;
+                    }
+                }
+                _ = sleep_until(due) => {}
+            }
+        }
+        sleep_until(due).await;
+        self.retries.pop_front().map(|(_, item)| item)
     }
 }
 
-pub async fn run(c: NewsConfig, symbol: String, tx: mpsc::Sender<NewsEvent>) {
-    if !c.enabled {
-        let _ = tx.send(NewsEvent::Status("disabled")).await;
+struct EmbeddedArticle {
+    article: Article,
+    embedding: RelevantEmbedding,
+    embedded_ms: i64,
+}
+
+async fn filter_articles(
+    client: &reqwest::Client,
+    config: &NewsConfig,
+    mut filter: EmbeddingFilter,
+    max_age_ms: i64,
+    input: mpsc::Receiver<Article>,
+    out: mpsc::Sender<EmbeddedArticle>,
+    status: &mpsc::Sender<NewsEvent>,
+) {
+    let mut queue = RetryQueue::new(input, ARTICLE_CAPACITY);
+    while let Some(article) = queue.next().await {
+        if !is_current(article.published_ms, now_ms(), max_age_ms) {
+            continue;
+        }
+        match filter
+            .screen(client, config, &article.title, &article.summary)
+            .await
+        {
+            Ok(Some(embedding)) => {
+                let embedded_ms = now_ms();
+                if is_current(article.published_ms, embedded_ms, max_age_ms)
+                    && out
+                        .send(EmbeddedArticle {
+                            article,
+                            embedding,
+                            embedded_ms,
+                        })
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                queue.retry(article);
+                let _ = status.try_send(NewsEvent::Status("embedding request failed; will retry"));
+            }
+        }
+    }
+}
+
+struct AnalysisBudget {
+    starts: VecDeque<Instant>,
+    limit: usize,
+    window: Duration,
+}
+
+impl AnalysisBudget {
+    async fn wait(&mut self) {
+        while let Some(&first) = self.starts.front() {
+            if first.elapsed() >= self.window {
+                self.starts.pop_front();
+            } else if self.starts.len() >= self.limit {
+                sleep_until(first + self.window).await;
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+async fn analyze_articles(
+    client: &reqwest::Client,
+    config: &NewsConfig,
+    max_age_ms: i64,
+    input: mpsc::Receiver<EmbeddedArticle>,
+    out: &mpsc::Sender<NewsEvent>,
+) {
+    let mut queue = RetryQueue::new(input, EMBEDDED_CAPACITY);
+    let mut recent = RecentEmbeddings::default();
+    let mut budget = AnalysisBudget {
+        starts: VecDeque::new(),
+        limit: config.max_items_per_poll,
+        window: Duration::from_secs(config.poll_secs),
+    };
+    while let Some(job) = queue.next().await {
+        let now = now_ms();
+        if !is_current(job.article.published_ms, now, max_age_ms) {
+            continue;
+        }
+        let Some(novelty) = recent.novelty(&job.embedding.vector, now) else {
+            continue;
+        };
+        budget.wait().await;
+        let analysis_started_ms = now_ms();
+        if !is_current(job.article.published_ms, analysis_started_ms, max_age_ms) {
+            continue;
+        }
+        budget.starts.push_back(Instant::now());
+        let event = match analyze(client, config, &job.article.title, &job.article.summary).await {
+            Ok(event) => event,
+            Err(_) => {
+                queue.retry(job);
+                let _ = out.try_send(NewsEvent::Status(
+                    "Qwen request failed; will retry analysis",
+                ));
+                continue;
+            }
+        };
+        let received_ms = now_ms();
+        if !is_current(job.article.published_ms, received_ms, max_age_ms) {
+            continue;
+        }
+        recent.record(job.embedding.vector, received_ms);
+        let signal = Signal {
+            id: format!("{:016x}", job.article.id),
+            source: job.article.source,
+            published_ms: job.article.published_ms,
+            received_ms,
+            event,
+            relevance: job.embedding.relevance,
+            novelty,
+            model: config.model.clone(),
+            embedding_model: config.embedding_model.clone(),
+            timing: Some(NewsTiming {
+                discovered_ms: job.article.discovered_ms,
+                embedded_ms: job.embedded_ms,
+                analysis_started_ms,
+            }),
+        };
+        if out.send(NewsEvent::Signal(signal)).await.is_err() {
+            return;
+        }
+        let _ = out.try_send(NewsEvent::Status("local model ready"));
+    }
+}
+
+pub async fn run(
+    config: NewsConfig,
+    symbol: String,
+    out: mpsc::Sender<NewsEvent>,
+    feed_health: watch::Sender<Vec<FeedHealth>>,
+) {
+    if !config.enabled {
+        let _ = out.send(NewsEvent::Status("disabled")).await;
         return;
     }
-    let client = match reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .user_agent(concat!(
             "SemanticLeverageEngine/",
@@ -115,133 +232,25 @@ pub async fn run(c: NewsConfig, symbol: String, tx: mpsc::Sender<NewsEvent>) {
         ))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-    {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let Ok(mut extractor) = Extractor::new(&c, &symbol) else {
+    else {
         return;
     };
-    let mut seen = HashSet::new();
-    let mut seeded = HashSet::new();
-    let mut pending = PendingArticles::default();
-    let max_age_ms = c.max_age_secs.saturating_mul(1000);
-    while !tx.is_closed() {
-        pending.expire(now_ms(), max_age_ms);
-        for url in &c.feeds {
-            let response = match client
-                .get(url)
-                .timeout(Duration::from_secs(12))
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    let _ = tx.send(NewsEvent::Status("RSS unavailable")).await;
-                    continue;
-                }
-            };
-            let feed = match read_feed(response).await.and_then(|body| {
-                feed_rs::parser::parse(body.as_slice())
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))
-            }) {
-                Ok(feed) => feed,
-                Err(_) => {
-                    let _ = tx
-                        .send(NewsEvent::Status("RSS download or parse failed"))
-                        .await;
-                    continue;
-                }
-            };
-            let first = seeded.insert(url.clone());
-            let source = reqwest::Url::parse(url)
-                .ok()
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .unwrap_or_default();
-            for entry in feed.entries {
-                let id = hash(&format!("{url}:{}", entry.id));
-                if first {
-                    seen.insert(id);
-                    continue;
-                }
-                if seen.contains(&id) {
-                    continue;
-                }
-                let Some(published) = entry.published.or(entry.updated) else {
-                    seen.insert(id);
-                    continue;
-                };
-                let published_ms = published.timestamp_millis();
-                if !is_current(published_ms, now_ms(), max_age_ms) {
-                    seen.insert(id);
-                    continue;
-                }
-                pending.enqueue(Article {
-                    id,
-                    source: source.clone(),
-                    published_ms,
-                    title: clip(entry.title.as_ref().map_or("", |t| &t.content), 500),
-                    summary: clip(entry.summary.as_ref().map_or("", |t| &t.content), 3000),
-                });
-            }
-        }
-
-        pending.expire(now_ms(), max_age_ms);
-        let attempts = pending.articles.len().min(c.max_items_per_poll);
-        for _ in 0..attempts {
-            let Some(article) = pending.take_next() else {
-                break;
-            };
-            if !is_current(article.published_ms, now_ms(), max_age_ms) {
-                continue;
-            }
-            match extractor
-                .extract(&client, &c, &article.title, &article.summary, now_ms())
-                .await
-            {
-                Ok(Some(extraction)) => {
-                    seen.insert(article.id);
-                    let received_ms = now_ms();
-                    if !is_current(article.published_ms, received_ms, max_age_ms) {
-                        continue;
-                    }
-                    let signal = Signal {
-                        id: format!("{:016x}", article.id),
-                        source: article.source,
-                        published_ms: article.published_ms,
-                        received_ms,
-                        event: extraction.event,
-                        relevance: extraction.relevance,
-                        novelty: extraction.novelty,
-                        model: c.model.clone(),
-                        embedding_model: c.embedding_model.clone(),
-                    };
-                    if tx.send(NewsEvent::Signal(signal)).await.is_err() {
-                        return;
-                    }
-                    let _ = tx.send(NewsEvent::Status("local model ready")).await;
-                }
-                Ok(None) => {
-                    seen.insert(article.id);
-                    let _ = tx.send(NewsEvent::Status("embedding filter active")).await;
-                }
-                Err(_) => {
-                    pending.retry(article);
-                    let _ = tx
-                        .send(NewsEvent::Status(
-                            "local model unavailable/invalid response; will retry",
-                        ))
-                        .await;
-                }
-            }
-        }
-        // Bounded dedup memory. On reset, seed again rather than reinterpret old headlines.
-        if seen.len() > 50_000 {
-            seen.clear();
-            seeded.clear();
-        }
-        sleep(Duration::from_secs(c.poll_secs)).await;
+    let Ok(filter) = EmbeddingFilter::new(&config, &symbol) else {
+        return;
+    };
+    let max_age_ms = config.max_age_secs.saturating_mul(1000);
+    let (articles, raw) = mpsc::channel(ARTICLE_CAPACITY);
+    let (relevant, screened) = mpsc::channel(EMBEDDED_CAPACITY);
+    tokio::select! {
+        _ = out.closed() => {}
+        _ = async {
+            tokio::join!(
+                feeds::run(&client, &config.feeds, Duration::from_secs(config.poll_secs),
+                    max_age_ms, articles, feed_health),
+                filter_articles(&client, &config, filter, max_age_ms, raw, relevant, &out),
+                analyze_articles(&client, &config, max_age_ms, screened, &out),
+            );
+        } => {}
     }
 }
 
@@ -253,44 +262,33 @@ mod tests {
         Article {
             id,
             published_ms,
+            discovered_ms: published_ms,
             source: String::new(),
             title: String::new(),
             summary: String::new(),
         }
     }
 
-    #[test]
-    fn feed_size_limit_applies_across_chunks() {
-        let mut body = vec![0; MAX_FEED_BYTES - 2];
-        append_feed_chunk(&mut body, &[1, 2]).unwrap();
-        assert_eq!(body.len(), MAX_FEED_BYTES);
-        assert!(append_feed_chunk(&mut body, &[3]).is_err());
-        assert!(body.ends_with(&[1, 2]));
+    #[tokio::test]
+    async fn pending_retry_does_not_block_new_articles() {
+        let (tx, rx) = mpsc::channel(2);
+        let mut queue = RetryQueue::new(rx, 2);
+        queue.retry(article(1, 1000));
+        tx.send(article(2, 2000)).await.unwrap();
+        assert_eq!(queue.next().await.unwrap().id, 2);
+        queue.retries[0].0 = Instant::now();
+        assert_eq!(queue.next().await.unwrap().id, 1);
     }
 
-    #[test]
-    fn failed_extraction_stays_queued_and_does_not_displace_other_articles() {
-        let mut pending = PendingArticles::default();
-        pending.enqueue(article(1, 1000));
-        pending.enqueue(article(2, 2000));
-        pending.enqueue(article(1, 1000));
-        let failed = pending.take_next().unwrap();
-        pending.retry(failed);
-        assert_eq!(pending.take_next().unwrap().id, 2);
-        assert_eq!(pending.take_next().unwrap().id, 1);
-        assert!(pending.take_next().is_none());
-    }
-
-    #[test]
-    fn queue_is_bounded_and_expires_old_articles() {
-        let mut pending = PendingArticles::default();
-        for id in 0..=MAX_PENDING {
-            pending.enqueue(article(id as u64, 1000 + id as i64));
-        }
-        assert_eq!(pending.articles.len(), MAX_PENDING);
-        pending.expire(2000, 900);
-        assert_eq!(pending.take_next().unwrap().id, 100);
-        pending.expire(3000, 900);
-        assert!(pending.take_next().is_none());
+    #[tokio::test]
+    async fn analysis_budget_expires_old_attempts_and_keeps_recent_failures() {
+        let now = Instant::now();
+        let mut budget = AnalysisBudget {
+            starts: VecDeque::from([now - Duration::from_secs(61), now]),
+            limit: 2,
+            window: Duration::from_secs(60),
+        };
+        budget.wait().await;
+        assert_eq!(budget.starts, VecDeque::from([now]));
     }
 }

@@ -31,12 +31,14 @@ pub struct Mark {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct Candle {
     pub close_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<f64>,
     pub high: f64,
     pub low: f64,
     pub close: f64,
     pub volume: f64,
     pub quote_volume: f64,
-    pub taker_buy: f64,
+    pub taker_buy: Option<f64>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct Interest {
@@ -53,11 +55,12 @@ pub enum Kind {
 pub enum MarketEvent {
     Book(Book),
     Mark(Mark),
+    Quote(Quote),
     Down(Kind),
     Candles(Vec<Candle>),
     Interest(Interest),
 }
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct Quote {
     pub book: Book,
     pub mark: Mark,
@@ -72,7 +75,7 @@ impl Quote {
     pub fn fresh(self, now: i64, limit: i64) -> bool {
         [self.book.recv, self.mark.recv, self.book.ts, self.mark.ts]
             .iter()
-            .all(|t| now - *t <= limit && *t - now <= 2000)
+            .all(|t| now.saturating_sub(*t) <= limit && t.saturating_sub(now) <= 2000)
     }
 }
 #[derive(Deserialize)]
@@ -99,7 +102,7 @@ struct RawMark {
     #[serde(rename = "E")]
     ts: i64,
 }
-fn pos(s: &str) -> Result<f64> {
+pub(crate) fn pos(s: &str) -> Result<f64> {
     let x: f64 = s.parse()?;
     if x.is_finite() && x > 0. {
         Ok(x)
@@ -196,18 +199,23 @@ fn parse_candles(rows: Vec<Vec<Value>>, now: i64) -> Result<Vec<Candle>> {
             }
             Ok(value)
         };
+        let taker_buy = number(9)?;
         let candle = Candle {
             close_ms,
+            open: Some(number(1)?),
             high: number(2)?,
             low: number(3)?,
             close: number(4)?,
             volume: number(5)?,
             quote_volume: number(7)?,
-            taker_buy: number(9)?,
+            taker_buy: Some(taker_buy),
         };
         if !(candle.low > 0.
             && (candle.low..=candle.high).contains(&candle.close)
-            && candle.taker_buy <= candle.volume)
+            && candle
+                .open
+                .is_some_and(|open| (candle.low..=candle.high).contains(&open))
+            && taker_buy <= candle.volume)
         {
             return Err(anyhow!("inconsistent candle"));
         }
@@ -225,10 +233,16 @@ struct RawInterest {
     time: i64,
 }
 
-async fn get_candles(client: &reqwest::Client, base: &str, symbol: &str) -> Result<Vec<Candle>> {
+pub async fn get_candles(
+    client: &reqwest::Client,
+    base: &str,
+    symbol: &str,
+    limit: u16,
+) -> Result<Vec<Candle>> {
+    let limit = limit.to_string();
     let rows = client
         .get(format!("{base}/fapi/v1/klines"))
-        .query(&[("symbol", symbol), ("interval", "1m"), ("limit", "120")])
+        .query(&[("symbol", symbol), ("interval", "1m"), ("limit", &limit)])
         .send()
         .await?
         .error_for_status()?
@@ -263,7 +277,7 @@ pub async fn run_statistics(base: String, symbol: String, tx: mpsc::Sender<Marke
     let base = base.trim_end_matches('/');
     while !tx.is_closed() {
         let (candles, interest) = tokio::join!(
-            get_candles(&client, base, &symbol),
+            get_candles(&client, base, &symbol, 120),
             get_interest(&client, base, &symbol)
         );
         if let Ok(candles) = candles {
@@ -291,7 +305,7 @@ mod tests {
         assert!(parse_candles(vec![row.clone()], 59_999)?.is_empty());
         let bars = parse_candles(vec![row], 60_000)?;
         assert_eq!(bars[0].quote_volume, 403.);
-        assert_eq!(bars[0].taker_buy, 3.);
+        assert_eq!(bars[0].taker_buy, Some(3.));
         Ok(())
     }
 }

@@ -1,10 +1,20 @@
 use anyhow::{bail, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Exchange {
+    #[default]
+    Binance,
+    Bybit,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub exchange: Exchange,
     pub symbol: String,
     pub book_ws: String,
     pub mark_ws: String,
@@ -27,19 +37,21 @@ pub struct Config {
     pub min_samples: u64,
     pub min_edge_bps: f64,
     pub confidence_z: f64,
+    #[serde(default = "default_semantic_weight")]
+    pub semantic_weight: f64,
     pub stop_bps: Vec<f64>,
     pub take_bps: Vec<f64>,
     pub leverage_grid: Vec<f64>,
     pub trail_fraction: f64,
-    pub news: NewsConfig,
     #[serde(default = "default_market_rest")]
     pub market_rest_url: String,
+    pub news: NewsConfig,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NewsConfig {
     pub enabled: bool,
-    pub feeds: Vec<String>,
+    pub feeds: Vec<FeedConfig>,
     pub poll_secs: u64,
     pub max_age_secs: i64,
     pub ollama_url: String,
@@ -55,7 +67,45 @@ pub struct NewsConfig {
     pub exposures: BTreeMap<String, NewsExposure>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum FeedConfig {
+    Url(String),
+    Named(NamedFeed),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NamedFeed {
+    pub url: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+impl FeedConfig {
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Url(url) => url,
+            Self::Named(feed) => &feed.url,
+        }
+    }
+
+    pub fn descriptor(&self) -> (String, Option<String>) {
+        match self {
+            Self::Url(url) => (
+                reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|value| value.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| "RSS source".into()),
+                None,
+            ),
+            Self::Named(feed) => (feed.name.clone(), feed.category.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct NewsExposure {
     pub instrument: Vec<String>,
@@ -64,6 +114,9 @@ pub struct NewsExposure {
 }
 fn default_market_rest() -> String {
     "https://fapi.binance.com".into()
+}
+fn default_semantic_weight() -> f64 {
+    0.5
 }
 fn default_embedding_model() -> String {
     "qwen3-embedding:0.6b".into()
@@ -105,6 +158,7 @@ impl Config {
         .iter()
         .any(|x| !x.is_finite() || *x <= 0. || *x > 1.)
             || !(0. ..=1.).contains(&self.trail_fraction)
+            || !(0. ..=1.).contains(&self.semantic_weight)
         {
             bail!("invalid fraction")
         }

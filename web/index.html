@@ -1,12 +1,86 @@
-<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SHE · Paper Research</title><style>
-:root{color-scheme:dark;--bg:#0b1118;--panel:#131c26;--border:#253241;--fg:#e9eef5;--muted:#91a3b8;--green:#73d6b0;--red:#ff9391;--blue:#8ebdff}*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:1450px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap;margin-bottom:24px}h1{font-size:26px;margin:0 0 4px;letter-spacing:-.7px}h2{font-size:16px;margin:0 0 14px}small,.muted{color:var(--muted)}.badge{border:1px solid var(--border);padding:7px 12px;border-radius:20px;font-size:12px;letter-spacing:.7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.panel,.metric{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px}.metric strong{display:block;font-size:24px;margin-top:8px;font-variant-numeric:tabular-nums}.green{color:var(--green)}.red{color:var(--red)}section{margin-top:16px}.split{display:grid;grid-template-columns:2fr 1fr;gap:12px}.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:right;padding:12px 9px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums}th{font-size:11px;color:var(--muted);font-weight:500}th:first-child,td:first-child,th:last-child,td:last-child{text-align:left}td:last-child{font-size:12px;color:var(--muted)}tr:last-child td{border-bottom:0}canvas{width:100%;height:280px;display:block}.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:12px}.signal{font-size:13px;line-height:1.75;overflow-wrap:anywhere;white-space:pre-line}.split>*{min-width:0}footer{margin-top:20px;color:var(--muted);line-height:1.5;font-size:12px}@media(max-width:850px){.split{grid-template-columns:1fr}main{padding:20px 12px}}
-</style></head><body><main><header><div><h1>Semantic Leverage Engine</h1><small>Research terminal · v0.3 · Live market / simulated execution</small></div><div class="badge" id="status">PAPER ONLY · CONNECTING</div></header>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Semantic Leverage Engine</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/workspace.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <span class="brand"><span class="brand-mark" aria-hidden="true">↗</span>Semantic Leverage Engine</span>
+    <div class="topbar-actions"><span class="badge" id="status" role="status">PAPER ONLY · CONNECTING</span><button class="button" id="exchange-settings" type="button">Exchange settings</button></div>
+  </div>
+</header>
+<main>
+<h1>Market workspace</h1>
+<div class="workspace-grid">
+  <section class="panel market-panel" aria-labelledby="market-heading">
+    <h2 id="market-heading">Market chart</h2>
+    <div class="market-tools">
+      <form class="market-form" id="market-form">
+        <select id="market-exchange" aria-label="Market exchange">
+          <option value="binance">Binance</option>
+          <option value="bybit">Bybit</option>
+        </select>
+        <input class="search" id="market-symbol" aria-label="Search market symbol" type="search" list="market-symbols" value="BTCUSDT" placeholder="Search market symbol" spellcheck="false" maxlength="24" autocomplete="off" required>
+        <datalist id="market-symbols"></datalist>
+        <button class="button primary" id="load-market" type="submit">Load market</button>
+      </form>
+      <div class="segments" id="market-ranges" role="group" aria-label="Market chart range">
+        <button type="button" data-range="30" aria-pressed="false">30m</button>
+        <button type="button" data-range="60" aria-pressed="true">1h</button>
+        <button type="button" data-range="120" aria-pressed="false">2h</button>
+      </div>
+    </div>
+    <div class="plot">
+      <canvas id="market-chart" tabindex="0" aria-label="One-minute price and volume chart. Use the arrow keys to inspect candles." aria-describedby="market-inspect"></canvas>
+      <p class="plot-empty" id="market-empty" role="status">Waiting for market data</p>
+    </div>
+    <div class="plot-foot"><output id="market-inspect">—</output><span id="market-provider"></span><button class="button compact" id="market-csv" type="button" disabled>CSV</button></div>
+    <p class="message" id="market-message" role="status"></p>
+  </section>
+  <section class="panel runs-panel" aria-labelledby="runs-heading">
+    <h2 id="runs-heading">Runs</h2>
+    <input class="search" id="run-search" type="search" aria-label="Search runs" placeholder="Search runs" autocomplete="off">
+    <div class="segments" id="run-filters" role="group" aria-label="Run status">
+      <button type="button" data-filter="all" aria-pressed="true">All</button>
+      <button type="button" data-filter="active" aria-pressed="false">Active</button>
+      <button type="button" data-filter="inactive" aria-pressed="false">Inactive</button>
+    </div>
+    <div id="run-list" class="run-list" role="group" aria-label="Paper runs"></div>
+    <p class="message muted" id="run-list-message" role="status">Loading runs…</p>
+    <div class="run-actions">
+      <span id="selected-run" class="muted">Select a run</span>
+      <div class="download-actions">
+        <a class="button compact" id="run-csv" hidden>CSV</a>
+        <a class="button compact" id="run-json" hidden>JSON</a>
+        <a class="button compact" id="run-jsonl" hidden>JSONL</a>
+      </div>
+    </div>
+  </section>
+</div>
+<section class="panel equity-panel" aria-labelledby="equity-heading">
+  <div class="panel-heading">
+    <div><h2 id="equity-heading">Portfolio equity</h2><p class="muted message" id="equity-source">Select a run to see its portfolio data.</p></div>
+    <div class="download-actions">
+      <button type="button" class="button" id="run-backtest" hidden>Run backtest</button>
+      <button type="button" class="button" id="backtest-export" hidden>Backtest JSON</button>
+    </div>
+  </div>
+  <div class="plot equity-plot"><canvas id="chart" aria-label="Portfolio equity in USDT"></canvas><p class="plot-empty" id="equity-empty">Waiting for portfolio data</p></div>
+  <div class="legend" id="legend"></div>
+  <p class="message" id="equity-message" role="status"></p>
+</section>
+<h2 class="section-title">Live diagnostics</h2>
 <div class="grid"><div class="metric"><small>Mark price · <span id="symbol">—</span></small><strong id="price">—</strong></div><div class="metric"><small>Spread (bps)</small><strong id="spread">—</strong></div><div class="metric"><small>Completed market paths</small><strong id="samples">—</strong></div><div class="metric"><small>Active shadow candidates</small><strong id="pending">—</strong></div><div class="metric"><small>RSI (14)</small><strong id="rsi">—</strong></div></div>
-<section class="split"><div class="panel"><h2>Portfolio equity · USDT</h2><canvas id="chart"></canvas><div class="legend" id="legend"></div></div><div class="panel"><h2>Economic events</h2><div class="signal" id="semantic">Waiting for an event</div><hr style="border:0;border-top:1px solid var(--border)"><h2>Calibration</h2><div class="signal" id="calibration">—</div></div></section>
+<section class="panel signal-panel"><div><h2>Economic events</h2><div class="signal" id="semantic">Waiting for an event</div></div><div><h2>Calibration</h2><div class="signal" id="calibration">—</div></div></section>
 <section class="panel">
 <h2>Forecasts</h2>
 <div class="tablewrap"><table>
-<thead><tr><th>Variant</th><th>Down</th><th>Flat</th><th>Up</th><th>Paths</th><th>Median return (bps)</th><th>Raw interval (bps)</th><th>Adjusted 80% interval (bps)</th><th>Paper decision</th></tr></thead>
+<thead><tr><th>Variant</th><th>Down</th><th>Flat</th><th>Up</th><th>Cases</th><th>Same regime</th><th>Same event type</th><th>Median return (bps)</th><th>Raw interval (bps)</th><th>Adjusted 80% interval (bps)</th><th>Paper decision</th></tr></thead>
 <tbody id="forecasts"></tbody>
 </table></div>
 </section>
@@ -19,11 +93,40 @@
 <div class="panel"><h2>Market indicators</h2><div class="signal" id="indicators">Waiting for quotes</div></div>
 </section>
 <section class="panel"><h2>Parallel portfolios</h2><div class="tablewrap"><table><thead><tr><th>Portfolio</th><th>Equity</th><th>Balance</th><th>Max DD</th><th>Trades</th><th>Win rate</th><th>Profit factor</th><th>Liq.</th><th>Fees</th><th>Position / Status</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section class="panel" id="feed-panel" hidden>
+<h2>News sources</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>Source</th><th>Category</th><th>Status</th><th>Last successful check (UTC)</th><th>Duration</th><th>Dated entries</th><th>Queued</th><th>Consecutive failures</th></tr></thead>
+<tbody id="feed-rows"></tbody>
+</table></div>
+</section>
 <footer>All orders are simulated. No live trading or API credentials. Top-of-book fills, funding and liquidation are approximations. Stale data prevents simulated fills; open positions remain exposed to gaps. Profitability is not established by this prototype.</footer></main>
+<dialog id="exchange-dialog" class="exchange-panel" aria-labelledby="exchange-heading">
+  <div class="panel-heading">
+    <h2 id="exchange-heading">Exchange connection</h2>
+    <form method="dialog"><button class="button" type="submit">Close</button></form>
+  </div>
+  <small id="active-exchange">Waiting for the active run</small>
+  <form class="exchange-form" id="exchange-form" aria-describedby="exchange-help">
+    <label>Exchange
+      <select id="exchange-select">
+        <option value="binance">Binance</option>
+        <option value="bybit">Bybit</option>
+      </select>
+    </label>
+    <label>USDT perpetual
+      <input id="exchange-symbol" value="BTCUSDT" maxlength="24" autocomplete="off" spellcheck="false" required>
+    </label>
+    <button id="exchange-check" type="submit">Test connection</button>
+    <button id="exchange-start" type="button">Start recorded run</button>
+  </form>
+  <p class="muted" id="exchange-help">Public market data. Starting a new run saves the current run as a checkpoint.</p>
+  <p id="exchange-result" role="status"></p>
+</dialog>
+
 <script>
-const $=id=>document.getElementById(id), num=(x,d=2)=>Number.isFinite(x)?x.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d}):'—', pct=x=>Number.isFinite(x)?num(100*x,1)+' %':'—';const colors=['#8ebdff','#73d6b0','#ffd47d'];
+const $=id=>document.getElementById(id), num=(x,d=2)=>Number.isFinite(x)?x.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d}):'—', pct=x=>Number.isFinite(x)?num(100*x,1)+' %':'—';
 function text(id,v){$(id).textContent=v}function cell(row,v,cls){const c=document.createElement('td');c.textContent=v;if(cls)c.className=cls;row.append(c)}
-function graph(ps){const canvas=$('chart'),rect=canvas.getBoundingClientRect(),dpr=devicePixelRatio||1;canvas.width=Math.max(1,rect.width*dpr);canvas.height=Math.max(1,rect.height*dpr);const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);const w=rect.width,h=rect.height,pad=52;const values=ps.flatMap(p=>p.history||[]);let legend=$('legend');legend.replaceChildren();if(!values.length)return;let lo=Math.min(...values.map(x=>x[1])),hi=Math.max(...values.map(x=>x[1]));let range=Math.max(hi-lo,1);lo-=range*.08;hi+=range*.08;if(hi-lo<1){lo-=.5;hi+=.5}let x0=Math.min(...values.map(x=>x[0])),x1=Math.max(...values.map(x=>x[0]));x1=Math.max(x1,x0+1000);let X=t=>pad+(w-pad-12)*(t-x0)/(x1-x0),Y=v=>10+(h-35)*(hi-v)/(hi-lo);ctx.font='11px system-ui';ctx.fillStyle='#91a3b8';ctx.strokeStyle='#253241';for(let i=0;i<5;i++){let v=lo+(hi-lo)*i/4,y=Y(v);ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(w-12,y);ctx.stroke();ctx.fillText(num(v,1),2,y+4)}ps.forEach((p,i)=>{const color=colors[i%colors.length];ctx.strokeStyle=color;ctx.lineWidth=1.6;ctx.beginPath();(p.history||[]).forEach(([t,v],j)=>j?ctx.lineTo(X(t),Y(v)):ctx.moveTo(X(t),Y(v)));ctx.stroke();let span=document.createElement('span');span.textContent='● '+p.name;span.style.color=color;legend.append(span)});}
 function tableRows(id, rows) {
     const body = $(id);
     body.replaceChildren();
@@ -35,9 +138,88 @@ function tableRows(id, rows) {
 }
 const variants = ['Technical', 'Semantic', 'Combined'];
 const exposureLabels = {instrument: 'Instrument', related_market: 'Related market', macroeconomy: 'Macroeconomy'};
+const duration = (start, end) => Number.isFinite(start) && Number.isFinite(end) && end >= start
+    ? `${num((end - start) / 1000, 1)} s` : '—';
+const feedLabels = {waiting: 'Waiting', ready: 'Available', not_modified: 'Unchanged',
+    request_error: 'Request failed', invalid_feed: 'Invalid feed', too_large: 'Feed too large'};
+function renderFeeds(feeds) {
+    $('feed-panel').hidden = feeds.length === 0;
+    tableRows('feed-rows', feeds.map(feed => {
+        const status = feed.status === 'http_error' ? `HTTP ${feed.http_status}` : feedLabels[feed.status];
+        const lastSuccess = Number.isFinite(feed.last_success_ms)
+            ? new Date(feed.last_success_ms).toISOString().slice(0, 19).replace('T', ' ') : '—';
+        return [feed.name, feed.category || '—', status + (feed.deferred ? ' · queue full' : ''),
+            lastSuccess, Number.isFinite(feed.duration_ms) ? `${num(feed.duration_ms, 0)} ms` : '—',
+            feed.dated_entries ?? '—', feed.queued_on_last_attempt, feed.consecutive_failures];
+    }));
+}
+const exchangeLabels = {binance:'Binance', bybit:'Bybit'};
+const exchangeControls = ['exchange-select', 'exchange-symbol', 'exchange-check', 'exchange-start'];
+let exchangeFormInitialized = false;
+
+function renderExchange(s) {
+    if (!s.exchange || !s.symbol) return;
+    text('active-exchange', `Active · ${exchangeLabels[s.exchange]} · ${s.symbol} · ${s.session ?? ''}`);
+    if (!exchangeFormInitialized) {
+        $('exchange-select').value = s.exchange;
+        $('exchange-symbol').value = s.symbol;
+        exchangeFormInitialized = true;
+    }
+}
+
+async function exchangeAction(start) {
+    const symbol = $('exchange-symbol');
+    if (!symbol.reportValidity()) return;
+    exchangeFormInitialized = true;
+    const selection = {exchange:$('exchange-select').value, symbol:symbol.value};
+    for (const id of exchangeControls) $(id).disabled = true;
+    const result = $('exchange-result');
+    result.className = 'muted';
+    result.textContent = start ? 'Checking market data and preparing the run…' : 'Checking public market data…';
+    try {
+        const response = await fetch(start ? '/api/exchanges/start' : '/api/exchanges/check', {
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(selection),
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data) throw new Error(data?.error || 'The dashboard could not complete the request.');
+        symbol.value = data.symbol;
+        const market = `${exchangeLabels[data.exchange]} · ${data.symbol}`;
+        result.className = 'green';
+        if (start) {
+            renderExchange(data);
+            workspace.followRun(data.session);
+            result.textContent = `${market} · Paper run started. Previous checkpoint: ${data.previous_session}`;
+        } else {
+            const price = new Intl.NumberFormat(undefined, {maximumSignificantDigits:10});
+            result.textContent = `${market} · Bid ${price.format(data.quote.book.bid)} · Ask ${price.format(data.quote.book.ask)} · Mark ${price.format(data.quote.mark.price)} USDT`;
+        }
+    } catch (error) {
+        result.className = 'red';
+        result.textContent = error.message || 'The dashboard could not complete the request.';
+    } finally {
+        for (const id of exchangeControls) $(id).disabled = false;
+    }
+}
+
+$('exchange-settings').addEventListener('click', () => $('exchange-dialog').showModal());
+workspace.init();
+$('exchange-form').addEventListener('input', () => {
+    exchangeFormInitialized = true;
+    text('exchange-result', '');
+});
+$('exchange-form').addEventListener('submit', event => {
+    event.preventDefault();
+    exchangeAction(false);
+});
+$('exchange-start').addEventListener('click', () => exchangeAction(true));
+
 function render(s) {
+    renderExchange(s);
     const ps = s.portfolios || [], q = s.quote, f = s.features, c = s.calibration || {};
     const technical = f?.technical, signal = s.last_signal, event = signal?.event;
+    const regime = f?.context?.market_regime;
     text('status', 'PAPER ONLY · ' + (s.fresh ? 'LIVE' : 'STALE / WAITING'));
     $('status').style.color = s.fresh ? 'var(--green)' : 'var(--red)';
     text('symbol', s.symbol || '—');
@@ -56,15 +238,22 @@ function render(s) {
         semantic.push(`Severity ${num(event.severity, 2)} · Uncertainty ${num(event.uncertainty, 2)} · ${num(event.expected_duration_hours, 1)} h`);
         semantic.push(...Object.entries(event.effects).filter(([, value]) => value !== 'unknown')
             .map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`));
+        if (signal.timing) {
+            const timing = signal.timing;
+            semantic.push(`Published to RSS ${duration(signal.published_ms, timing.discovered_ms)} · RSS to signal ${duration(timing.discovered_ms, signal.received_ms)}`);
+            semantic.push(`To embedding ${duration(timing.discovered_ms, timing.embedded_ms)} · Qwen queue ${duration(timing.embedded_ms, timing.analysis_started_ms)} · Qwen ${duration(timing.analysis_started_ms, signal.received_ms)}`);
+        }
     }
     text('semantic', semantic.join('\n'));
     text('calibration', [
         `Paths in rolling history: ${c.observations ?? '—'}`,
+        ...(s.warm_start ? [`Warm start: ${s.warm_start.paths} paths · ${s.warm_start.semantic_events} events`] : []),
         `Distinct events with a completed path: ${c.semantic_events ?? '—'}`,
         `Discarded paths: ${c.discarded ?? '—'} · Unresolved or rejected trials: ${c.rejected ?? '—'}`,
         `Minimum comparable cases per variant: ${c.min_samples ?? '—'}`,
     ].join('\n'));
     text('indicators', f ? [
+        regime ? `Regime: ${regime.trend} trend · ${regime.volatility} volatility` : 'Market regime unavailable',
         `SMA 20 ${num(technical?.sma20)} · EMA 12 / 26 ${num(technical?.ema12)} / ${num(technical?.ema26)}`,
         `MACD ${num(technical?.macd)} · Signal ${num(technical?.macd_signal)} · ATR ${num(technical?.atr14)}`,
         `Bollinger ${num(technical?.bollinger_lower)}–${num(technical?.bollinger_upper)} · VWAP ${num(technical?.vwap20)}`,
@@ -81,7 +270,8 @@ function render(s) {
             ? `Warming up (${forecast.calibration_samples}/${forecast.calibration_minimum})` : '—';
         const decision = plan ? `${a.decision} · ${plan.leverage}x · ${num(plan.notional)} USDT · SL ${plan.stop_bps} / TP ${plan.take_bps} bps`
             : `No Trade · ${a?.reason || 'waiting for fresh quotes'}`;
-        return [mode, pct(forecast?.p_down), pct(forecast?.p_flat), pct(forecast?.p_up), forecast?.samples ?? '—',
+        return [mode, pct(forecast?.p_down), pct(forecast?.p_flat), pct(forecast?.p_up),
+            a?.matches?.selected ?? forecast?.samples ?? '—', a?.matches?.same_regime ?? '—', a?.matches?.same_event_kind ?? '—',
             q ? `${num(q.median_bps)} @ ${forecast.seconds.at(-1)} s` : '—',
             q ? `${num(q.lower_bps)} to ${num(q.upper_bps)}` : '—', interval, decision];
     }));
@@ -101,7 +291,8 @@ function render(s) {
             p.trades ? pct(p.wins / p.trades) : '—', p.negative ? num(p.positive / p.negative) : p.positive ? '∞' : '—',
             p.liquidations, num(p.fees), position];
     }));
-    graph(ps);
+    renderFeeds(s.news_feeds || []);
+    workspace.update(s);
 }
 async function tick(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();render(await r.json())}catch{ text('status','PAPER ONLY · CONNECTION LOST');$('status').style.color='var(--red)'}finally{setTimeout(tick,1000)}}tick();
 </script></body></html>

@@ -7,6 +7,48 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrendRegime {
+    Falling,
+    Sideways,
+    Rising,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolatilityRegime {
+    Quiet,
+    Normal,
+    Elevated,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MarketRegime {
+    pub trend: TrendRegime,
+    pub volatility: VolatilityRegime,
+}
+
+impl MarketRegime {
+    fn classify(normalized_trend: f64, relative_volatility: f64) -> Self {
+        let trend = if normalized_trend > 0.5 {
+            TrendRegime::Rising
+        } else if normalized_trend < -0.5 {
+            TrendRegime::Falling
+        } else {
+            TrendRegime::Sideways
+        };
+        let volatility = if relative_volatility > 1.5 {
+            VolatilityRegime::Elevated
+        } else if relative_volatility < 2. / 3. {
+            VolatilityRegime::Quiet
+        } else {
+            VolatilityRegime::Normal
+        };
+        Self { trend, volatility }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Technical {
     pub sma20: f64,
@@ -21,11 +63,23 @@ pub struct Technical {
     pub vwap20: Option<f64>,
     pub support20: f64,
     pub resistance20: f64,
-    pub volume_delta20: f64,
+    pub volume_delta20: Option<f64>,
     pub historical_volatility_bps: f64,
     pub candle_close_ms: i64,
     #[serde(skip)]
     volume20: f64,
+    #[serde(skip)]
+    regime: MarketRegime,
+}
+
+fn realized_volatility(candles: &[Candle]) -> f64 {
+    let returns: Vec<_> = candles
+        .windows(2)
+        .map(|pair| (pair[1].close / pair[0].close - 1.) * 10_000.)
+        .collect();
+    let n = returns.len() as f64;
+    let mean = returns.iter().sum::<f64>() / n;
+    (returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.)).sqrt()
 }
 
 impl Technical {
@@ -47,16 +101,17 @@ impl Technical {
             .sum::<f64>()
             / 20.)
             .sqrt();
-        let returns: Vec<_> = candles[candles.len() - 21..]
-            .windows(2)
-            .map(|pair| (pair[1].close / pair[0].close - 1.) * 10_000.)
-            .collect();
-        let mean = returns.iter().sum::<f64>() / 20.;
-        let volatility = (returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / 19.).sqrt();
+        let split = candles.len() - 21;
+        // The periods share a boundary price but have no returns in common.
+        let volatility = realized_volatility(&candles[split..]);
+        let prior_volatility = realized_volatility(&candles[..=split]);
         let volume20 = recent.iter().map(|b| b.volume).sum::<f64>();
         let vwap20 =
             (volume20 > 0.).then(|| recent.iter().map(|b| b.quote_volume).sum::<f64>() / volume20);
-        let volume_delta20 = recent.iter().map(|b| 2. * b.taker_buy - b.volume).sum();
+        let volume_delta20 = recent
+            .iter()
+            .map(|b| b.taker_buy.map(|buy| 2. * buy - b.volume))
+            .sum();
 
         let mut ema12 = candles[0].close;
         let mut ema26 = ema12;
@@ -91,12 +146,17 @@ impl Technical {
         } else {
             50.
         };
+        let macd = ema12 - ema26;
+        let regime = MarketRegime::classify(
+            macd / atr14.max(last.close / 10_000.),
+            volatility.max(0.01) / prior_volatility.max(0.01),
+        );
         Some(Self {
             sma20,
             ema12,
             ema26,
             rsi14,
-            macd: ema12 - ema26,
+            macd,
             macd_signal,
             atr14,
             vwap20,
@@ -111,6 +171,7 @@ impl Technical {
             historical_volatility_bps: volatility,
             candle_close_ms: last.close_ms,
             volume20,
+            regime,
         })
     }
 }
@@ -201,6 +262,8 @@ impl ExposureRules {
 pub struct SemanticContext {
     pub scopes: [[Option<f64>; ECONOMIC_CHANNELS]; ECONOMIC_SCOPES],
     pub dominant_event: u64,
+    #[serde(default)]
+    pub dominant_kind: Option<EventKind>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -208,6 +271,8 @@ pub struct Context {
     pub market: Option<[Option<f64>; 6]>,
     #[serde(default)]
     pub semantic: Option<SemanticContext>,
+    #[serde(default)]
+    pub market_regime: Option<MarketRegime>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -288,7 +353,9 @@ impl FeatureEngine {
             [
                 Some((t.macd / t.atr14.max(quote.mid() / 10_000.) / 4.).clamp(-1., 1.)),
                 Some((t.historical_volatility_bps / 20.).clamp(0., 1.)),
-                (t.volume20 > 0.).then(|| (t.volume_delta20 / t.volume20).clamp(-1., 1.)),
+                t.volume_delta20
+                    .filter(|_| t.volume20 > 0.)
+                    .map(|delta| (delta / t.volume20).clamp(-1., 1.)),
                 Some(imbalance),
                 Some((funding_bps / 10.).clamp(-1., 1.)),
                 interest.and_then(|(_, change)| change.map(|x| (x / 2.).clamp(-1., 1.))),
@@ -327,13 +394,14 @@ impl FeatureEngine {
             }
             if observed {
                 news_count += 1;
-                if dominant.is_none_or(|(_, previous)| weight >= previous) {
-                    dominant = Some((*key, weight));
+                if dominant.is_none_or(|(_, _, previous)| weight >= previous) {
+                    dominant = Some((*key, signal.event.event, weight));
                 }
             }
         }
-        let semantic = dominant.map(|(dominant_event, _)| SemanticContext {
+        let semantic = dominant.map(|(dominant_event, event, _)| SemanticContext {
             dominant_event,
+            dominant_kind: (event != EventKind::Other).then_some(event),
             scopes: std::array::from_fn(|scope| {
                 std::array::from_fn(|i| {
                     (weights[scope][i] > 0.).then(|| sums[scope][i] / weights[scope][i].max(1.))
@@ -349,7 +417,11 @@ impl FeatureEngine {
             open_interest: interest.map(|(i, _)| i.quantity),
             open_interest_change_pct: interest.and_then(|(_, change)| change),
             news_count,
-            context: Context { market, semantic },
+            context: Context {
+                market,
+                semantic,
+                market_regime: technical.map(|view| view.regime),
+            },
         }
     }
 }
@@ -359,6 +431,31 @@ mod tests {
     use super::*;
     use crate::market::{Book, Mark};
     use serde_json::json;
+
+    #[test]
+    fn volatility_regime_compares_disjoint_closed_candle_returns() {
+        let mut price = 100.;
+        let bars: Vec<_> = (0..40)
+            .map(|i| {
+                if i >= 20 {
+                    price += if i % 2 == 0 { 0.5 } else { 2. };
+                }
+                Candle {
+                    close_ms: 60_000 * i,
+                    open: None,
+                    high: price + 0.1,
+                    low: price - 0.1,
+                    close: price,
+                    volume: 1.,
+                    quote_volume: price,
+                    taker_buy: Some(0.5),
+                }
+            })
+            .collect();
+        let view = Technical::from_candles(&bars).unwrap();
+        assert_eq!(view.regime.trend, TrendRegime::Rising);
+        assert_eq!(view.regime.volatility, VolatilityRegime::Elevated);
+    }
 
     #[test]
     fn asset_aggregation_uses_configured_entities_and_separates_exposures() -> anyhow::Result<()> {
@@ -419,6 +516,7 @@ mod tests {
         let features = engine.observe(quote, now);
         assert_eq!(features.news_count, 2);
         let semantic = features.context.semantic.unwrap();
+        assert_eq!(semantic.dominant_kind, Some(EventKind::MacroRelease));
         assert_eq!(semantic.scopes[0][0], Some(1.));
         assert_eq!(semantic.scopes[1][0], None);
         assert_eq!(semantic.scopes[2][0], Some(-1.));
@@ -431,12 +529,13 @@ mod tests {
         let mut bars: Vec<_> = (0..40)
             .map(|i| Candle {
                 close_ms: 60_000 * i,
+                open: None,
                 high: 102.,
                 low: 98.,
                 close: 100.,
                 volume: 4.,
                 quote_volume: 400.,
-                taker_buy: 3.,
+                taker_buy: Some(3.),
             })
             .collect();
         let flat = Technical::from_candles(&bars).unwrap();
@@ -444,7 +543,7 @@ mod tests {
         assert_eq!(flat.macd, 0.);
         assert_eq!(flat.atr14, 4.);
         assert_eq!(flat.vwap20, Some(100.));
-        assert_eq!(flat.volume_delta20, 40.);
+        assert_eq!(flat.volume_delta20, Some(40.));
         bars.last_mut().unwrap().high = 110.;
         assert_eq!(Technical::from_candles(&bars).unwrap().resistance20, 102.);
         bars.remove(20);
