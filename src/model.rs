@@ -1,0 +1,982 @@
+//! Forecasts and candidate outcomes are learned from the same completed market paths.
+use crate::{
+    analysis::Context,
+    config::Config,
+    market::Quote,
+    paper::{Outcome, Plan, Side, Trade},
+};
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+pub const HISTORY_LIMIT: usize = 512;
+const PATH_STEPS: usize = 4;
+const MATCH_DISTANCE: f64 = 0.55;
+const MIN_CALIBRATION_ERRORS: usize = 20;
+const CALIBRATION_WINDOW: usize = 128;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Mode {
+    Technical,
+    Semantic,
+    Combined,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Technical, Self::Semantic, Self::Combined];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Technical => 0,
+            Self::Semantic => 1,
+            Self::Combined => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Technical => "Technical",
+            Self::Semantic => "Semantic",
+            Self::Combined => "Combined",
+        }
+    }
+}
+
+fn effect_distance(left: Option<f64>, right: Option<f64>) -> f64 {
+    match (left, right) {
+        (Some(a), Some(b)) => (a - b).abs() / 2.,
+        (None, None) => 0.,
+        _ => 1.,
+    }
+}
+
+fn market_distance(a: [Option<f64>; 6], b: [Option<f64>; 6]) -> f64 {
+    let d: [f64; 6] = std::array::from_fn(|i| effect_distance(a[i], b[i]));
+    // Trend, volatility, trade flow and derivatives each contribute one block.
+    (d[0] + d[1] + (d[2] + d[3]) / 2. + (d[4] + d[5]) / 2.) / 4.
+}
+
+fn economic_distance(a: [Option<f64>; 6], b: [Option<f64>; 6]) -> Option<f64> {
+    let mut total = 0.;
+    let mut compared = 0;
+    let mut overlap = false;
+    for (x, y) in a.into_iter().zip(b) {
+        if x.is_some() || y.is_some() {
+            total += effect_distance(x, y);
+            compared += 1;
+            overlap |= x.is_some() && y.is_some();
+        }
+    }
+    overlap.then(|| total / compared as f64)
+}
+
+fn distance(mode: Mode, a: Context, b: Context) -> Option<f64> {
+    match mode {
+        Mode::Technical => Some(market_distance(a.market?, b.market?)),
+        Mode::Semantic => economic_distance(a.economics?, b.economics?),
+        Mode::Combined => {
+            let technical = market_distance(a.market?, b.market?);
+            match (a.economics, b.economics) {
+                (Some(left), Some(right)) => {
+                    let economic = economic_distance(left, right)?;
+                    (technical <= MATCH_DISTANCE && economic <= MATCH_DISTANCE)
+                        .then(|| (technical + economic) / 2.)
+                }
+                (None, _) => Some(technical),
+                (Some(_), None) => None,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+struct Scores {
+    n: u64,
+    brier_sum: f64,
+    covered: u64,
+    #[serde(default)]
+    interval_comparison: IntervalComparison,
+}
+
+impl Scores {
+    fn record(&mut self, forecast: Prediction, path: Path, compare_intervals: bool) {
+        let last = PATH_STEPS - 1;
+        let outcome = path[last];
+        let category = direction(outcome);
+        self.n += 1;
+        self.brier_sum += forecast
+            .probabilities
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p - f64::from(i == category)).powi(2))
+            .sum::<f64>();
+        let raw = forecast.raw[last];
+        self.covered += u64::from(raw.miss(outcome) == 0.);
+        if let Some(adjusted) = forecast.adjusted.filter(|_| compare_intervals) {
+            self.interval_comparison
+                .record(raw, adjusted[last], outcome);
+        }
+    }
+
+    fn summary(self) -> ScoreSummary {
+        ScoreSummary {
+            count: self.n,
+            brier: (self.n > 0).then(|| self.brier_sum / self.n as f64),
+            coverage80: (self.n > 0).then(|| self.covered as f64 / self.n as f64),
+            interval_comparison: self.interval_comparison.summary(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+struct IntervalComparison {
+    count: u64,
+    raw_covered: u64,
+    adjusted_covered: u64,
+    raw_score: f64,
+    adjusted_score: f64,
+}
+
+impl IntervalComparison {
+    fn record(&mut self, raw: Quantile, adjusted: Quantile, outcome: f64) {
+        self.count += 1;
+        self.raw_covered += u64::from(raw.miss(outcome) == 0.);
+        self.adjusted_covered += u64::from(adjusted.miss(outcome) == 0.);
+        self.raw_score += raw.interval_score(outcome);
+        self.adjusted_score += adjusted.interval_score(outcome);
+    }
+
+    fn summary(self) -> Option<IntervalSummary> {
+        let n = self.count as f64;
+        (self.count > 0).then(|| IntervalSummary {
+            count: self.count,
+            raw_coverage80: self.raw_covered as f64 / n,
+            adjusted_coverage80: self.adjusted_covered as f64 / n,
+            raw_interval_score_bps: self.raw_score / n,
+            adjusted_interval_score_bps: self.adjusted_score / n,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct IntervalSummary {
+    pub count: u64,
+    pub raw_coverage80: f64,
+    pub adjusted_coverage80: f64,
+    pub raw_interval_score_bps: f64,
+    pub adjusted_interval_score_bps: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ScoreSummary {
+    pub count: u64,
+    pub brier: Option<f64>,
+    pub coverage80: Option<f64>,
+    pub interval_comparison: Option<IntervalSummary>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Evaluation {
+    pub mode: Mode,
+    pub all: ScoreSummary,
+    pub paired: ScoreSummary,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct BaselineEvaluation {
+    pub all: ScoreSummary,
+    pub paired: ScoreSummary,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct Stats {
+    pub n: u64,
+    pub mean_bps: f64,
+    m2: f64,
+    pub wins: u64,
+    pub liquidations: u64,
+}
+
+impl Stats {
+    fn add(&mut self, outcome: CandidateOutcome) {
+        self.n += 1;
+        let delta = outcome.bps - self.mean_bps;
+        self.mean_bps += delta / self.n as f64;
+        self.m2 += delta * (outcome.bps - self.mean_bps);
+        self.wins += u64::from(outcome.bps > 0.);
+        self.liquidations += u64::from(outcome.liquidated);
+    }
+
+    fn lower(self, z: f64) -> f64 {
+        self.mean_bps
+            - z * (self.m2 / (self.n - 1) as f64 / self.n as f64)
+                .max(0.)
+                .sqrt()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+struct CandidateOutcome {
+    bps: f64,
+    liquidated: bool,
+}
+
+type Path = [f64; PATH_STEPS];
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Observation {
+    context: Context,
+    path: Path,
+    outcomes: Vec<Option<CandidateOutcome>>,
+}
+
+#[derive(Clone, Copy)]
+struct Prediction {
+    probabilities: [f64; 3],
+    raw: [Quantile; PATH_STEPS],
+    adjusted: Option<[Quantile; PATH_STEPS]>,
+}
+
+fn direction(return_bps: f64) -> usize {
+    if return_bps < 0. {
+        0
+    } else if return_bps > 0. {
+        2
+    } else {
+        1
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Quantile {
+    pub lower_bps: f64,
+    pub median_bps: f64,
+    pub upper_bps: f64,
+}
+
+impl Quantile {
+    fn miss(self, value: f64) -> f64 {
+        (self.lower_bps - value).max(value - self.upper_bps).max(0.)
+    }
+
+    fn interval_score(self, value: f64) -> f64 {
+        self.upper_bps - self.lower_bps + 10. * self.miss(value)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CalibrationWindow {
+    misses: VecDeque<Path>,
+}
+
+impl CalibrationWindow {
+    fn update(&mut self, forecast: Prediction, actual: Path) {
+        if self.misses.len() == CALIBRATION_WINDOW {
+            self.misses.pop_front();
+        }
+        self.misses
+            .push_back(std::array::from_fn(|i| forecast.raw[i].miss(actual[i])));
+    }
+
+    fn adjust(&self, raw: [Quantile; PATH_STEPS]) -> Option<[Quantile; PATH_STEPS]> {
+        let n = self.misses.len();
+        if n < MIN_CALIBRATION_ERRORS {
+            return None;
+        }
+        let rank = (4 * (n + 1)).div_ceil(5);
+        Some(std::array::from_fn(|i| {
+            let mut misses: Vec<_> = self.misses.iter().map(|past| past[i]).collect();
+            let (_, correction, _) = misses.select_nth_unstable_by(rank - 1, f64::total_cmp);
+            Quantile {
+                lower_bps: raw[i].lower_bps - *correction,
+                upper_bps: raw[i].upper_bps + *correction,
+                median_bps: raw[i].median_bps,
+            }
+        }))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Forecast {
+    pub samples: usize,
+    pub seconds: [f64; PATH_STEPS],
+    pub p_down: f64,
+    pub p_flat: f64,
+    pub p_up: f64,
+    pub up_interval_95: [f64; 2],
+    pub quantiles: [Quantile; PATH_STEPS],
+    pub adjusted_quantiles80: Option<[Quantile; PATH_STEPS]>,
+    pub calibration_samples: usize,
+    pub calibration_minimum: usize,
+    pub paths_bps: Vec<Path>,
+}
+
+fn quantile(values: &[f64], fraction: f64) -> f64 {
+    let position = (values.len() - 1) as f64 * fraction;
+    let low = position.floor() as usize;
+    let high = position.ceil() as usize;
+    values[low] + (values[high] - values[low]) * position.fract()
+}
+
+fn wilson(probability: f64, samples: usize) -> [f64; 2] {
+    let n = samples as f64;
+    let z = 1.96_f64;
+    let denominator = 1. + z * z / n;
+    let center = (probability + z * z / (2. * n)) / denominator;
+    let radius =
+        z * ((probability * (1. - probability) + z * z / (4. * n)) / n).sqrt() / denominator;
+    [(center - radius).max(0.), (center + radius).min(1.)]
+}
+
+impl Forecast {
+    fn from_paths(
+        paths_bps: Vec<Path>,
+        horizon_secs: i64,
+        calibration: &CalibrationWindow,
+    ) -> Self {
+        let mut counts = [0; 3];
+        for path in &paths_bps {
+            counts[direction(path[PATH_STEPS - 1])] += 1;
+        }
+        let samples = paths_bps.len();
+        let probs = counts.map(|count| count as f64 / samples as f64);
+        let quantiles = std::array::from_fn(|i| {
+            let mut values: Vec<_> = paths_bps.iter().map(|path| path[i]).collect();
+            values.sort_by(f64::total_cmp);
+            Quantile {
+                lower_bps: quantile(&values, 0.1),
+                median_bps: quantile(&values, 0.5),
+                upper_bps: quantile(&values, 0.9),
+            }
+        });
+        Self {
+            samples,
+            seconds: std::array::from_fn(|i| {
+                (i + 1) as f64 * horizon_secs as f64 / PATH_STEPS as f64
+            }),
+            p_down: probs[0],
+            p_flat: probs[1],
+            p_up: probs[2],
+            up_interval_95: wilson(probs[2], samples),
+            adjusted_quantiles80: calibration.adjust(quantiles),
+            calibration_samples: calibration.misses.len(),
+            calibration_minimum: MIN_CALIBRATION_ERRORS,
+            quantiles,
+            paths_bps,
+        }
+    }
+
+    fn prediction(&self) -> Prediction {
+        Prediction {
+            probabilities: [self.p_down, self.p_flat, self.p_up],
+            raw: self.quantiles,
+            adjusted: self.adjusted_quantiles80,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct Choice {
+    pub plan: Plan,
+    pub stats: Stats,
+    pub lower_bps: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Assessment {
+    pub mode: Mode,
+    pub forecast: Option<Forecast>,
+    pub decision: &'static str,
+    pub reason: &'static str,
+    pub choice: Option<Choice>,
+}
+
+struct Trial {
+    trade: Trade,
+    result: Option<Option<CandidateOutcome>>,
+}
+
+struct Sampling {
+    context: Context,
+    start_ms: i64,
+    mid: f64,
+    path: Path,
+    step: usize,
+    trials: Vec<Trial>,
+    predictions: [Option<Prediction>; 3],
+    baseline: Option<Prediction>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Baseline {
+    calibration: CalibrationWindow,
+    all: Scores,
+    paired: Scores,
+}
+
+#[derive(Default)]
+pub struct Model {
+    history: VecDeque<Observation>,
+    sampling: Option<Sampling>,
+    last_sample: i64,
+    pub completed: u64,
+    pub rejected: u64,
+    pub discarded: u64,
+    scores: [Scores; 3],
+    paired_scores: [Scores; 3],
+    calibration: [CalibrationWindow; 3],
+    baseline: Baseline,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ModelCheckpoint {
+    history: VecDeque<Observation>,
+    last_sample: i64,
+    completed: u64,
+    rejected: u64,
+    discarded: u64,
+    scores: [Scores; 3],
+    paired_scores: [Scores; 3],
+    #[serde(default)]
+    calibration: [CalibrationWindow; 3],
+    #[serde(default)]
+    baseline: Option<Baseline>,
+}
+
+pub fn candidate_plans(c: &Config) -> impl Iterator<Item = Plan> + '_ {
+    c.leverage_grid.iter().copied().flat_map(move |leverage| {
+        c.stop_bps
+            .iter()
+            .copied()
+            .filter(move |stop| {
+                *stop < 10_000. / leverage - c.maintenance_bps - c.fee_bps - c.slippage_bps
+            })
+            .flat_map(move |stop_bps| {
+                c.take_bps.iter().copied().flat_map(move |take_bps| {
+                    [Side::Long, Side::Short].into_iter().map(move |side| Plan {
+                        side,
+                        leverage,
+                        stop_bps,
+                        take_bps,
+                        notional: c.sample_notional,
+                        horizon_secs: c.horizon_secs,
+                    })
+                })
+            })
+    })
+}
+
+impl Model {
+    pub fn into_checkpoint(self) -> ModelCheckpoint {
+        ModelCheckpoint {
+            history: self.history,
+            last_sample: self.last_sample,
+            completed: self.completed,
+            rejected: self.rejected,
+            discarded: self.discarded,
+            scores: self.scores,
+            paired_scores: self.paired_scores,
+            calibration: self.calibration,
+            baseline: Some(self.baseline),
+        }
+    }
+
+    pub fn resume(saved: ModelCheckpoint, config: &Config) -> Result<Self> {
+        let planned = candidate_plans(config).count();
+        ensure!(
+            saved.history.len() <= HISTORY_LIMIT
+                && saved.history.iter().all(|o| o.outcomes.len() == planned),
+            "checkpoint is incompatible with the configured simulation grid"
+        );
+        ensure!(
+            saved
+                .calibration
+                .iter()
+                .chain(saved.baseline.iter().map(|b| &b.calibration))
+                .all(|window| window.misses.len() <= CALIBRATION_WINDOW),
+            "checkpoint interval calibration exceeds the rolling window"
+        );
+        // Earlier checkpoints did not score the common zero-drift reference.
+        let paired_scores = if saved.baseline.is_some() {
+            saved.paired_scores
+        } else {
+            [Scores::default(); 3]
+        };
+        Ok(Self {
+            history: saved.history,
+            last_sample: saved.last_sample,
+            completed: saved.completed,
+            rejected: saved.rejected,
+            discarded: saved.discarded,
+            scores: saved.scores,
+            paired_scores,
+            calibration: saved.calibration,
+            baseline: saved.baseline.unwrap_or_default(),
+            sampling: None,
+        })
+    }
+
+    pub fn observations(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.sampling.as_ref().map_or(0, |sample| {
+            sample.trials.iter().filter(|t| t.result.is_none()).count()
+        })
+    }
+
+    pub fn discard_inflight(&mut self) {
+        if let Some(sample) = self.sampling.take() {
+            self.discarded += 1;
+            self.rejected += sample.trials.len() as u64;
+        }
+    }
+
+    pub fn evaluation(&self) -> [Evaluation; 3] {
+        Mode::ALL.map(|mode| Evaluation {
+            mode,
+            all: self.scores[mode.index()].summary(),
+            paired: self.paired_scores[mode.index()].summary(),
+        })
+    }
+
+    pub fn baseline_evaluation(&self) -> BaselineEvaluation {
+        BaselineEvaluation {
+            all: self.baseline.all.summary(),
+            paired: self.baseline.paired.summary(),
+        }
+    }
+
+    fn forecast(&self, mode: Mode, cases: &[&Observation], c: &Config) -> Forecast {
+        Forecast::from_paths(
+            cases.iter().map(|case| case.path).collect(),
+            c.horizon_secs,
+            &self.calibration[mode.index()],
+        )
+    }
+
+    fn baseline_prediction(&self, c: &Config) -> Option<Prediction> {
+        if self.history.len() < c.min_samples as usize {
+            return None;
+        }
+        // Match each observed path with its opposite to preserve a zero-drift reference.
+        let paths = self
+            .history
+            .iter()
+            .rev()
+            .take((c.min_samples as usize).max(64))
+            .flat_map(|case| [case.path, case.path.map(|r| -r)])
+            .collect();
+        Some(Forecast::from_paths(paths, c.horizon_secs, &self.baseline.calibration).prediction())
+    }
+
+    fn comparable(&self, mode: Mode, context: Context, min_samples: u64) -> Vec<&Observation> {
+        let mut ranked: Vec<_> = self
+            .history
+            .iter()
+            .rev()
+            .filter_map(|case| {
+                distance(mode, context, case.context)
+                    .filter(|d| *d <= MATCH_DISTANCE)
+                    .map(|d| (d, case))
+            })
+            .collect();
+        ranked.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        ranked
+            .into_iter()
+            .take((min_samples as usize).max(64))
+            .map(|(_, case)| case)
+            .collect()
+    }
+
+    pub fn maybe_sample(&mut self, context: Context, q: Quote, now: i64, c: &Config) {
+        if self.sampling.is_some()
+            || now - self.last_sample < c.sample_interval_secs * 1000
+            || (context.market.is_none() && context.economics.is_none())
+        {
+            return;
+        }
+        let predictions = Mode::ALL.map(|mode| {
+            let cases = self.comparable(mode, context, c.min_samples);
+            (cases.len() >= c.min_samples as usize)
+                .then(|| self.forecast(mode, &cases, c).prediction())
+        });
+        let trials = candidate_plans(c)
+            .map(|plan| Trial {
+                trade: Trade::new(plan, now),
+                result: None,
+            })
+            .collect();
+        self.sampling = Some(Sampling {
+            context,
+            start_ms: now,
+            mid: q.mid(),
+            path: [0.; PATH_STEPS],
+            step: 0,
+            trials,
+            predictions,
+            baseline: self.baseline_prediction(c),
+        });
+        self.last_sample = now;
+    }
+
+    pub fn advance(&mut self, q: Quote, now: i64, c: &Config) {
+        let Some(sample) = self.sampling.as_mut() else {
+            return;
+        };
+        let duration = c.horizon_secs * 1000;
+        if sample.step < PATH_STEPS {
+            let due = sample.start_ms + duration * (sample.step as i64 + 1) / PATH_STEPS as i64;
+            let slack = c.stale_ms.min(duration / (PATH_STEPS as i64 * 2));
+            if now > due + slack {
+                self.discard_inflight();
+                return;
+            }
+            if now >= due && q.book.recv >= due {
+                sample.path[sample.step] = (q.mid() / sample.mid - 1.) * 10_000.;
+                sample.step += 1;
+            }
+        }
+        for trial in sample.trials.iter_mut().filter(|t| t.result.is_none()) {
+            match trial.trade.advance(q, now, c) {
+                Outcome::Pending => {}
+                Outcome::Rejected(_) => trial.result = Some(None),
+                Outcome::Closed(closed) => {
+                    trial.result = Some(Some(CandidateOutcome {
+                        bps: closed.net / closed.plan.notional * 10_000.,
+                        liquidated: closed.reason == "liquidation",
+                    }))
+                }
+            }
+        }
+        if sample.step < PATH_STEPS
+            || (now <= sample.start_ms + duration + 2 * c.latency_ms + 2 * c.stale_ms
+                && sample.trials.iter().any(|trial| trial.result.is_none()))
+        {
+            return;
+        }
+        let sample = self.sampling.take().expect("active sample");
+        let paired = sample.predictions.iter().all(Option::is_some);
+        let adjusted_paired = sample
+            .predictions
+            .iter()
+            .chain([&sample.baseline])
+            .all(|prediction| prediction.is_some_and(|p| p.adjusted.is_some()));
+        for (i, prediction) in sample.predictions.into_iter().enumerate() {
+            if let Some(prediction) = prediction {
+                self.scores[i].record(prediction, sample.path, true);
+                if paired {
+                    self.paired_scores[i].record(prediction, sample.path, adjusted_paired);
+                }
+                self.calibration[i].update(prediction, sample.path);
+            }
+        }
+        if let Some(prediction) = sample.baseline {
+            self.baseline.all.record(prediction, sample.path, true);
+            if paired {
+                self.baseline
+                    .paired
+                    .record(prediction, sample.path, adjusted_paired);
+            }
+            self.baseline.calibration.update(prediction, sample.path);
+        }
+        let outcomes: Vec<_> = sample
+            .trials
+            .into_iter()
+            .map(|trial| trial.result.flatten())
+            .collect();
+        self.rejected += outcomes.iter().filter(|o| o.is_none()).count() as u64;
+        self.completed += 1;
+        if self.history.len() == HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(Observation {
+            context: sample.context,
+            path: sample.path,
+            outcomes,
+        });
+    }
+
+    pub fn assess(
+        &self,
+        mode: Mode,
+        context: Context,
+        q: Quote,
+        equity: f64,
+        c: &Config,
+    ) -> Assessment {
+        let mut result = Assessment {
+            mode,
+            forecast: None,
+            decision: "No Trade",
+            reason: "insufficient comparable paths",
+            choice: None,
+        };
+        let cases = self.comparable(mode, context, c.min_samples);
+        if cases.len() < c.min_samples as usize {
+            if distance(mode, context, context).is_none() {
+                result.reason = "waiting for input for this model";
+            }
+            return result;
+        }
+        result.forecast = Some(self.forecast(mode, &cases, c));
+        let spread = q.spread_bps();
+        if spread > c.max_spread_bps || equity <= 0. {
+            result.reason = "market or portfolio risk limit";
+            return result;
+        }
+        result.reason = "no candidate with positive conservative net edge";
+        for (i, mut plan) in candidate_plans(c).enumerate() {
+            let mut stats = Stats::default();
+            for observed in cases.iter().filter_map(|case| case.outcomes[i]) {
+                stats.add(observed);
+            }
+            if stats.n < c.min_samples {
+                continue;
+            }
+            let lower = stats.lower(c.confidence_z);
+            if lower <= c.min_edge_bps {
+                continue;
+            }
+            let planned_loss =
+                (plan.stop_bps + 2. * c.fee_bps + 2. * c.slippage_bps + spread) / 10_000.;
+            let available = if plan.side == Side::Long {
+                q.book.ask * q.book.ask_qty
+            } else {
+                q.book.bid * q.book.bid_qty
+            };
+            plan.notional = (equity * c.risk_fraction / planned_loss)
+                .min(equity * c.max_margin_fraction * plan.leverage)
+                .min(available * c.max_top_fraction * 0.99)
+                .min(c.sample_notional);
+            if plan.notional < 5. {
+                continue;
+            }
+            let score = plan.notional * lower / 10_000.;
+            if result.choice.is_none_or(|old| score > old.score) {
+                result.choice = Some(Choice {
+                    plan,
+                    stats,
+                    lower_bps: lower,
+                    score,
+                });
+            }
+        }
+        if let Some(choice) = result.choice {
+            result.decision = if choice.plan.side == Side::Long {
+                "Long"
+            } else {
+                "Short"
+            };
+            result.reason = "positive conservative net edge";
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market::{Book, Mark};
+
+    #[test]
+    fn interval_calibration_uses_prior_misses_at_each_horizon() -> Result<()> {
+        let mut window = CalibrationWindow::default();
+        let raw = [Quantile {
+            lower_bps: 10.,
+            median_bps: 11.,
+            upper_bps: 12.,
+        }; PATH_STEPS];
+        let forecast = Prediction {
+            probabilities: [0., 0., 1.],
+            raw,
+            adjusted: None,
+        };
+        let actual = [5., 8., 7., 9.];
+        for _ in 1..MIN_CALIBRATION_ERRORS {
+            window.update(forecast, actual);
+        }
+        assert!(window.adjust(raw).is_none());
+        window.update(forecast, [-100.; PATH_STEPS]);
+        let encoded = serde_json::to_string(&window)?;
+        let mut restored: CalibrationWindow = serde_json::from_str(&encoded)?;
+        let adjusted = restored.adjust(raw).unwrap();
+        assert_eq!(adjusted.map(|q| q.lower_bps), actual);
+        assert_eq!(adjusted.map(|q| q.upper_bps), [17., 14., 15., 13.]);
+        let mut stats = Scores::default();
+        stats.record(
+            Prediction {
+                adjusted: Some(adjusted),
+                ..forecast
+            },
+            actual,
+            true,
+        );
+        let summary = stats.summary().interval_comparison.unwrap();
+        assert_eq!(
+            (summary.raw_coverage80, summary.adjusted_coverage80),
+            (0., 1.)
+        );
+        assert_eq!(
+            (
+                summary.raw_interval_score_bps,
+                summary.adjusted_interval_score_bps
+            ),
+            (12., 4.)
+        );
+        for _ in 0..CALIBRATION_WINDOW {
+            restored.update(forecast, [11.; PATH_STEPS]);
+        }
+        assert_eq!(restored.misses.len(), CALIBRATION_WINDOW);
+        assert_eq!(restored.adjust(raw).unwrap()[0].lower_bps, 10.);
+        Ok(())
+    }
+
+    #[test]
+    fn older_checkpoint_keeps_forecasts_but_starts_the_baseline_comparison_from_zero() -> Result<()>
+    {
+        let cfg = Config::parse(include_str!("../config.toml"))?;
+        let scores = [Scores {
+            n: 7,
+            ..Scores::default()
+        }; 3];
+        let model = Model {
+            scores,
+            paired_scores: scores,
+            ..Model::default()
+        };
+        let mut old = serde_json::to_value(model.into_checkpoint())?;
+        old.as_object_mut().unwrap().remove("baseline");
+        old.as_object_mut().unwrap().remove("calibration");
+        let restored = Model::resume(serde_json::from_value(old)?, &cfg)?;
+        assert_eq!(restored.evaluation()[0].all.count, 7);
+        assert_eq!(restored.evaluation()[0].paired.count, 0);
+        assert_eq!(restored.baseline_evaluation().paired.count, 0);
+        Ok(())
+    }
+
+    fn quote(price: f64, time: i64) -> Quote {
+        Quote {
+            book: Book {
+                bid: price - 0.005,
+                ask: price + 0.005,
+                bid_qty: 1000.,
+                ask_qty: 1000.,
+                ts: time,
+                recv: time,
+            },
+            mark: Mark {
+                price,
+                rate: 0.,
+                next: 0,
+                ts: time,
+                recv: time,
+            },
+        }
+    }
+
+    fn context(market: f64, effect: f64) -> Context {
+        Context {
+            market: Some([Some(market); 6]),
+            economics: Some([Some(effect), None, None, None, None, None]),
+        }
+    }
+
+    #[test]
+    fn ablation_variants_select_cases_from_only_their_own_inputs() -> Result<()> {
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.min_samples = 2;
+        let mut model = Model::default();
+        for (case, bps, winner) in [
+            (context(1., -1.), 8., Side::Long),
+            (context(1., -1.), 10., Side::Long),
+            (context(-1., 1.), -8., Side::Short),
+            (context(-1., 1.), -10., Side::Short),
+        ] {
+            model.history.push_back(Observation {
+                context: case,
+                path: [bps / 4., bps / 2., bps * 0.75, bps],
+                outcomes: candidate_plans(&c)
+                    .map(|p| {
+                        Some(CandidateOutcome {
+                            bps: if p.side == winner { 12. } else { -12. },
+                            liquidated: false,
+                        })
+                    })
+                    .collect(),
+            });
+        }
+        let query = context(1., 1.);
+        let quote = quote(100., 1_000_000);
+        let tech = model.assess(Mode::Technical, query, quote, 1000., &c);
+        let semantic = model.assess(Mode::Semantic, query, quote, 1000., &c);
+        let combined = model.assess(Mode::Combined, query, quote, 1000., &c);
+        assert_eq!(tech.forecast.unwrap().p_up, 1.);
+        assert_eq!(semantic.forecast.unwrap().p_down, 1.);
+        assert_eq!(tech.choice.unwrap().plan.side, Side::Long);
+        assert_eq!(semantic.choice.unwrap().plan.side, Side::Short);
+        assert_eq!(combined.decision, "No Trade");
+        assert!(combined.forecast.is_none());
+        let fallback = model.assess(
+            Mode::Combined,
+            Context {
+                market: query.market,
+                economics: None,
+            },
+            quote,
+            1000.,
+            &c,
+        );
+        assert_eq!(fallback.forecast.unwrap().p_up, 1.);
+        assert_eq!(fallback.choice.unwrap().plan.side, Side::Long);
+        Ok(())
+    }
+
+    #[test]
+    fn scores_only_forecasts_made_before_the_shared_observation() -> Result<()> {
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.min_samples = 2;
+        c.horizon_secs = 8;
+        c.sample_interval_secs = 10;
+        c.latency_ms = 0;
+        let mut model = Model::default();
+        let features = context(0.5, 0.8);
+        for sample in 0..3 {
+            let start = 1_000_000 + 10_000 * sample;
+            model.maybe_sample(features, quote(100., start), start, &c);
+            assert_eq!(model.completed, sample as u64);
+            for step in 1..=4 {
+                let ts = start + step * 2000;
+                model.advance(quote(100. + step as f64 * 0.1, ts), ts, &c);
+            }
+            // These sparse fixtures enter on the first update, two seconds after the origin.
+            model.advance(quote(100.4, start + 10_000), start + 10_000, &c);
+            assert_eq!(model.completed, sample as u64 + 1);
+        }
+        let evaluation = model.evaluation();
+        assert!(evaluation
+            .iter()
+            .all(|result| result.paired.count == 1 && result.paired.brier == Some(0.)));
+        let snapshot = serde_json::to_string(&model.into_checkpoint())?;
+        let restored = Model::resume(serde_json::from_str(&snapshot)?, &c)?;
+        assert_eq!(restored.observations(), 3);
+        assert_eq!(restored.evaluation()[0].paired.count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_landmarks_never_create_calibration_data() -> Result<()> {
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.horizon_secs = 8;
+        let mut model = Model::default();
+        let start = 1_000_000;
+        model.maybe_sample(context(0., 0.7), quote(100., start), start, &c);
+        model.advance(quote(101., start + 4000), start + 4000, &c);
+        assert_eq!(model.discarded, 1);
+        assert_eq!(model.observations(), 0);
+        assert_eq!(model.pending(), 0);
+        Ok(())
+    }
+}

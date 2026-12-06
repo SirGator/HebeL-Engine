@@ -1,0 +1,40 @@
+# PAPER ONLY. All amounts are USDT; all percentage inputs ending in _bps are basis points.
+symbol = "BTCUSDT"
+book_ws = "wss://fstream.binance.com/public/ws/{symbol}@bookTicker"
+mark_ws = "wss://fstream.binance.com/market/ws/{symbol}@markPrice@1s"
+market_rest_url = "https://fapi.binance.com"
+listen = "127.0.0.1:8091"
+start_balance = 1000.0
+fee_bps = 5.0                  # per side, illustrative taker fee
+slippage_bps = 1.0             # per side, additional to actual bid/ask
+maintenance_bps = 40.0         # illustrative flat maintenance margin, not exchange tiers
+liquidation_fee_bps = 10.0     # illustrative
+latency_ms = 250
+stale_ms = 3500
+risk_fraction = 0.005         # planned loss / equity, not guaranteed maximum
+max_margin_fraction = 0.10
+max_drawdown_fraction = 0.20  # permanent entry halt for this session
+max_top_fraction = 0.25        # entry limited to this fraction of displayed top-of-book qty
+max_spread_bps = 8.0
+sample_notional = 500.0
+horizon_secs = 60
+sample_interval_secs = 65     # non-overlapping per candidate (approx. incl. latency)
+min_samples = 30
+min_edge_bps = 1.0
+confidence_z = 2.0            # heuristic lower bound, NOT a valid proof of significance
+stop_bps = [10.0, 20.0, 40.0]
+take_bps = [20.0, 40.0, 80.0]
+leverage_grid = [1.0, 10.0, 50.0, 100.0, 200.0]
+trail_fraction = 0.0          # 0 disables; e.g. 0.5 retains half of favorable excursion
+
+[news]
+enabled = true
+feeds = ["https://www.federalreserve.gov/feeds/press_all.xml", "https://www.federalreserve.gov/feeds/speeches.xml"]
+poll_secs = 60
+max_age_secs = 900
+ollama_url = "http://127.0.0.1:11434/api/chat"
+model = "qwen2.5:7b"
+embedding_model = "qwen3-embedding:0.6b"
+embedding_min_similarity = 0.35
+topics = ["monetary policy, inflation, interest rates, financing costs and economic activity", "cryptocurrency regulation, digital asset demand, supply and market liquidity"]
+max_items_per_poll = 4

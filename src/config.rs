@@ -1,0 +1,176 @@
+use anyhow::{bail, Result};
+use serde::Deserialize;
+use std::net::SocketAddr;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub symbol: String,
+    pub book_ws: String,
+    pub mark_ws: String,
+    pub listen: SocketAddr,
+    pub start_balance: f64,
+    pub fee_bps: f64,
+    pub slippage_bps: f64,
+    pub maintenance_bps: f64,
+    pub liquidation_fee_bps: f64,
+    pub latency_ms: i64,
+    pub stale_ms: i64,
+    pub risk_fraction: f64,
+    pub max_margin_fraction: f64,
+    pub max_drawdown_fraction: f64,
+    pub max_top_fraction: f64,
+    pub max_spread_bps: f64,
+    pub sample_notional: f64,
+    pub horizon_secs: i64,
+    pub sample_interval_secs: i64,
+    pub min_samples: u64,
+    pub min_edge_bps: f64,
+    pub confidence_z: f64,
+    pub stop_bps: Vec<f64>,
+    pub take_bps: Vec<f64>,
+    pub leverage_grid: Vec<f64>,
+    pub trail_fraction: f64,
+    pub news: NewsConfig,
+    #[serde(default = "default_market_rest")]
+    pub market_rest_url: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewsConfig {
+    pub enabled: bool,
+    pub feeds: Vec<String>,
+    pub poll_secs: u64,
+    pub max_age_secs: i64,
+    pub ollama_url: String,
+    pub model: String,
+    pub max_items_per_poll: usize,
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    #[serde(default = "default_embedding_similarity")]
+    pub embedding_min_similarity: f64,
+    #[serde(default)]
+    pub topics: Vec<String>,
+}
+fn default_market_rest() -> String {
+    "https://fapi.binance.com".into()
+}
+fn default_embedding_model() -> String {
+    "qwen3-embedding:0.6b".into()
+}
+fn default_embedding_similarity() -> f64 {
+    0.35
+}
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        let c: Self = toml::from_str(text)?;
+        c.validate()?;
+        Ok(c)
+    }
+    fn validate(&self) -> Result<()> {
+        let positive = [
+            self.start_balance,
+            self.max_spread_bps,
+            self.sample_notional,
+            self.confidence_z,
+        ];
+        let nonnegative = [
+            self.fee_bps,
+            self.slippage_bps,
+            self.maintenance_bps,
+            self.liquidation_fee_bps,
+            self.min_edge_bps,
+        ];
+        if positive.iter().any(|x| !x.is_finite() || *x <= 0.)
+            || nonnegative.iter().any(|x| !x.is_finite() || *x < 0.)
+        {
+            bail!("invalid numeric config")
+        }
+        if [
+            self.risk_fraction,
+            self.max_margin_fraction,
+            self.max_drawdown_fraction,
+            self.max_top_fraction,
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x <= 0. || *x > 1.)
+            || !(0. ..=1.).contains(&self.trail_fraction)
+        {
+            bail!("invalid fraction")
+        }
+        if self.latency_ms < 0
+            || self.latency_ms > 10_000
+            || self.stale_ms < 1000
+            || self.horizon_secs < 5
+            || self.horizon_secs > 3600
+            || self.sample_interval_secs
+                < self.horizon_secs + (2 * self.latency_ms + 999) / 1000 + 1
+            || !(2..=crate::model::HISTORY_LIMIT as u64).contains(&self.min_samples)
+        {
+            bail!("invalid timing/sample configuration")
+        }
+        if self.stop_bps.is_empty()
+            || self.take_bps.is_empty()
+            || self.leverage_grid.is_empty()
+            || self
+                .stop_bps
+                .iter()
+                .chain(&self.take_bps)
+                .any(|x| !x.is_finite() || *x <= 0. || *x >= 10000.)
+            || self
+                .leverage_grid
+                .iter()
+                .any(|x| !x.is_finite() || *x < 1. || *x > 200.)
+            || self.stop_bps.len() * self.take_bps.len() * self.leverage_grid.len() > 300
+        {
+            bail!("invalid search grid")
+        }
+        if !self.symbol.chars().all(|c| c.is_ascii_alphanumeric())
+            || self.symbol.is_empty()
+            || !self.listen.ip().is_loopback()
+        {
+            bail!("invalid symbol or non-loopback dashboard")
+        }
+        let market_url = reqwest::Url::parse(&self.market_rest_url)?;
+        if market_url.scheme() != "https"
+            || market_url.host().is_none()
+            || !market_url.username().is_empty()
+            || market_url.password().is_some()
+            || market_url.query().is_some()
+            || market_url.fragment().is_some()
+        {
+            bail!("market_rest_url must be a public-data HTTPS base URL");
+        }
+        if self.news.enabled {
+            let url = reqwest::Url::parse(&self.news.ollama_url)?;
+            if url.scheme() != "http"
+                || !matches!(
+                    url.host_str(),
+                    Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+                )
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                bail!("Ollama must be local HTTP loopback")
+            }
+            if self.news.poll_secs < 15
+                || self.news.max_age_secs < 1
+                || self.news.max_items_per_poll == 0
+            {
+                bail!("invalid news settings")
+            }
+            if self.news.embedding_model.trim().is_empty()
+                || !(0. ..=1.).contains(&self.news.embedding_min_similarity)
+                || self.news.topics.len() > 16
+                || self
+                    .news
+                    .topics
+                    .iter()
+                    .any(|topic| topic.trim().is_empty() || topic.len() > 400)
+            {
+                bail!("invalid news embedding settings");
+            }
+        }
+        Ok(())
+    }
+}

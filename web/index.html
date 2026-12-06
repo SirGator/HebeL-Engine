@@ -1,0 +1,104 @@
+<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SHE · Paper Research</title><style>
+:root{color-scheme:dark;--bg:#0b1118;--panel:#131c26;--border:#253241;--fg:#e9eef5;--muted:#91a3b8;--green:#73d6b0;--red:#ff9391;--blue:#8ebdff}*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}main{max-width:1450px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap;margin-bottom:24px}h1{font-size:26px;margin:0 0 4px;letter-spacing:-.7px}h2{font-size:16px;margin:0 0 14px}small,.muted{color:var(--muted)}.badge{border:1px solid var(--border);padding:7px 12px;border-radius:20px;font-size:12px;letter-spacing:.7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.panel,.metric{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px}.metric strong{display:block;font-size:24px;margin-top:8px;font-variant-numeric:tabular-nums}.green{color:var(--green)}.red{color:var(--red)}section{margin-top:16px}.split{display:grid;grid-template-columns:2fr 1fr;gap:12px}.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:right;padding:12px 9px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums}th{font-size:11px;color:var(--muted);font-weight:500}th:first-child,td:first-child,th:last-child,td:last-child{text-align:left}td:last-child{font-size:12px;color:var(--muted)}tr:last-child td{border-bottom:0}canvas{width:100%;height:280px;display:block}.legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:12px}.signal{font-size:13px;line-height:1.75;overflow-wrap:anywhere;white-space:pre-line}.split>*{min-width:0}footer{margin-top:20px;color:var(--muted);line-height:1.5;font-size:12px}@media(max-width:850px){.split{grid-template-columns:1fr}main{padding:20px 12px}}
+</style></head><body><main><header><div><h1>Semantic Leverage Engine</h1><small>Research terminal · v0.2 · Live market / simulated execution</small></div><div class="badge" id="status">PAPER ONLY · CONNECTING</div></header>
+<div class="grid"><div class="metric"><small>Mark price · <span id="symbol">—</span></small><strong id="price">—</strong></div><div class="metric"><small>Spread (bps)</small><strong id="spread">—</strong></div><div class="metric"><small>Completed market paths</small><strong id="samples">—</strong></div><div class="metric"><small>Active shadow candidates</small><strong id="pending">—</strong></div><div class="metric"><small>RSI (14)</small><strong id="rsi">—</strong></div></div>
+<section class="split"><div class="panel"><h2>Portfolio equity · USDT</h2><canvas id="chart"></canvas><div class="legend" id="legend"></div></div><div class="panel"><h2>Economic events</h2><div class="signal" id="semantic">Waiting for an event</div><hr style="border:0;border-top:1px solid var(--border)"><h2>Calibration</h2><div class="signal" id="calibration">—</div></div></section>
+<section class="panel">
+<h2>Forecasts</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>Variant</th><th>Down</th><th>Flat</th><th>Up</th><th>Paths</th><th>Median return (bps)</th><th>Raw interval (bps)</th><th>Adjusted 80% interval (bps)</th><th>Paper decision</th></tr></thead>
+<tbody id="forecasts"></tbody>
+</table></div>
+</section>
+<section class="split">
+<div class="panel"><h2>Forecast comparison</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>Variant</th><th>Paired forecasts</th><th>Brier score</th><th>Paired intervals</th><th>Coverage raw / adjusted</th><th>Interval score raw / adjusted</th></tr></thead>
+<tbody id="evaluation"></tbody>
+</table></div></div>
+<div class="panel"><h2>Market indicators</h2><div class="signal" id="indicators">Waiting for quotes</div></div>
+</section>
+<section class="panel"><h2>Parallel portfolios</h2><div class="tablewrap"><table><thead><tr><th>Portfolio</th><th>Equity</th><th>Balance</th><th>Max DD</th><th>Trades</th><th>Win rate</th><th>Profit factor</th><th>Liq.</th><th>Fees</th><th>Position / Status</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<footer>All orders are simulated. No live trading or API credentials. Top-of-book fills, funding and liquidation are approximations. Stale data prevents simulated fills; open positions remain exposed to gaps. Profitability is not established by this prototype.</footer></main>
+<script>
+const $=id=>document.getElementById(id), num=(x,d=2)=>Number.isFinite(x)?x.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d}):'—', pct=x=>Number.isFinite(x)?num(100*x,1)+' %':'—';const colors=['#8ebdff','#73d6b0','#ffd47d'];
+function text(id,v){$(id).textContent=v}function cell(row,v,cls){const c=document.createElement('td');c.textContent=v;if(cls)c.className=cls;row.append(c)}
+function graph(ps){const canvas=$('chart'),rect=canvas.getBoundingClientRect(),dpr=devicePixelRatio||1;canvas.width=Math.max(1,rect.width*dpr);canvas.height=Math.max(1,rect.height*dpr);const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);const w=rect.width,h=rect.height,pad=52;const values=ps.flatMap(p=>p.history||[]);let legend=$('legend');legend.replaceChildren();if(!values.length)return;let lo=Math.min(...values.map(x=>x[1])),hi=Math.max(...values.map(x=>x[1]));let range=Math.max(hi-lo,1);lo-=range*.08;hi+=range*.08;if(hi-lo<1){lo-=.5;hi+=.5}let x0=Math.min(...values.map(x=>x[0])),x1=Math.max(...values.map(x=>x[0]));x1=Math.max(x1,x0+1000);let X=t=>pad+(w-pad-12)*(t-x0)/(x1-x0),Y=v=>10+(h-35)*(hi-v)/(hi-lo);ctx.font='11px system-ui';ctx.fillStyle='#91a3b8';ctx.strokeStyle='#253241';for(let i=0;i<5;i++){let v=lo+(hi-lo)*i/4,y=Y(v);ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(w-12,y);ctx.stroke();ctx.fillText(num(v,1),2,y+4)}ps.forEach((p,i)=>{const color=colors[i%colors.length];ctx.strokeStyle=color;ctx.lineWidth=1.6;ctx.beginPath();(p.history||[]).forEach(([t,v],j)=>j?ctx.lineTo(X(t),Y(v)):ctx.moveTo(X(t),Y(v)));ctx.stroke();let span=document.createElement('span');span.textContent='● '+p.name;span.style.color=color;legend.append(span)});}
+function tableRows(id, rows) {
+    const body = $(id);
+    body.replaceChildren();
+    for (const values of rows) {
+        const row = document.createElement('tr');
+        for (const value of values) cell(row, value);
+        body.append(row);
+    }
+}
+const variants = ['Technical', 'Semantic', 'Combined'];
+function render(s) {
+    const ps = s.portfolios || [], q = s.quote, f = s.features, c = s.calibration || {};
+    const technical = f?.technical, signal = s.last_signal, event = signal?.event;
+    text('status', 'PAPER ONLY · ' + (s.fresh ? 'LIVE' : 'STALE / WAITING'));
+    $('status').style.color = s.fresh ? 'var(--green)' : 'var(--red)';
+    text('symbol', s.symbol || '—');
+    text('price', num(q?.mark?.price));
+    text('spread', num(f?.spread_bps));
+    text('samples', c.completed ?? '—');
+    text('pending', c.pending ?? '—');
+    text('rsi', num(technical?.rsi14, 1));
+    const semantic = [
+        s.news_status || 'Waiting for the news worker',
+        `Active events: ${f?.news_count ?? 0}`,
+    ];
+    if (event) {
+        semantic.push(`${event.event.replaceAll('_', ' ')} · ${event.affected_entity} · ${signal.source}`);
+        semantic.push(`Severity ${num(event.severity, 2)} · Uncertainty ${num(event.uncertainty, 2)} · ${num(event.expected_duration_hours, 1)} h`);
+        semantic.push(...Object.entries(event.effects).filter(([, value]) => value !== 'unknown')
+            .map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`));
+    }
+    text('semantic', semantic.join('\n'));
+    text('calibration', [
+        `Paths in rolling history: ${c.observations ?? '—'}`,
+        `Discarded paths: ${c.discarded ?? '—'} · Unresolved or rejected trials: ${c.rejected ?? '—'}`,
+        `Minimum comparable paths and candidate outcomes: ${c.min_samples ?? '—'}`,
+    ].join('\n'));
+    text('indicators', f ? [
+        `SMA 20 ${num(technical?.sma20)} · EMA 12 / 26 ${num(technical?.ema12)} / ${num(technical?.ema26)}`,
+        `MACD ${num(technical?.macd)} · Signal ${num(technical?.macd_signal)} · ATR ${num(technical?.atr14)}`,
+        `Bollinger ${num(technical?.bollinger_lower)}–${num(technical?.bollinger_upper)} · VWAP ${num(technical?.vwap20)}`,
+        `Support ${num(technical?.support20)} · Resistance ${num(technical?.resistance20)}`,
+        `Volume delta ${num(technical?.volume_delta20)} · Imbalance ${pct(f.imbalance)}`,
+        `Funding ${num(f.funding_bps, 3)} bps · Open interest ${num(f.open_interest)} · Change ${num(f.open_interest_change_pct)} %`,
+        `Historical volatility ${num(technical?.historical_volatility_bps)} bps`,
+    ].join('\n') : 'Waiting for fresh quotes');
+    tableRows('forecasts', variants.map(mode => {
+        const a = (s.assessments || []).find(item => item.mode === mode);
+        const forecast = a?.forecast, q = forecast?.quantiles.at(-1), plan = a?.choice?.plan;
+        const adjusted = forecast?.adjusted_quantiles80?.at(-1);
+        const interval = adjusted ? `${num(adjusted.lower_bps)} to ${num(adjusted.upper_bps)}` : forecast
+            ? `Warming up (${forecast.calibration_samples}/${forecast.calibration_minimum})` : '—';
+        const decision = plan ? `${a.decision} · ${plan.leverage}x · ${num(plan.notional)} USDT · SL ${plan.stop_bps} / TP ${plan.take_bps} bps`
+            : `No Trade · ${a?.reason || 'waiting for fresh quotes'}`;
+        return [mode, pct(forecast?.p_down), pct(forecast?.p_flat), pct(forecast?.p_up), forecast?.samples ?? '—',
+            q ? `${num(q.median_bps)} @ ${forecast.seconds.at(-1)} s` : '—',
+            q ? `${num(q.lower_bps)} to ${num(q.upper_bps)}` : '—', interval, decision];
+    }));
+    tableRows('evaluation', [...variants, 'Zero drift'].map(mode => {
+        const item = mode === 'Zero drift' ? s.baseline_evaluation : (s.evaluation || []).find(entry => entry.mode === mode);
+        const paired = item?.paired, interval = paired?.interval_comparison;
+        return [mode, paired?.count ?? 0, num(paired?.brier, 3), interval?.count ?? 0,
+            interval ? `${pct(interval.raw_coverage80)} / ${pct(interval.adjusted_coverage80)}` : '—',
+            interval ? `${num(interval.raw_interval_score_bps)} / ${num(interval.adjusted_interval_score_bps)}` : '—'];
+    }));
+    tableRows('rows', ps.map(p => {
+        const t = p.trade;
+        const position = p.halted ? 'HALTED' : t
+            ? `${t.plan.side} ${t.plan.leverage}x · ${t.entry ? 'open' : 'pending'} · SL ${t.plan.stop_bps} / TP ${t.plan.take_bps} bps`
+            : p.last_reason;
+        return [p.name, num(p.equity), num(p.balance), pct(p.max_drawdown), p.trades,
+            p.trades ? pct(p.wins / p.trades) : '—', p.negative ? num(p.positive / p.negative) : p.positive ? '∞' : '—',
+            p.liquidations, num(p.fees), position];
+    }));
+    graph(ps);
+}
+async function tick(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();render(await r.json())}catch{ text('status','PAPER ONLY · CONNECTION LOST');$('status').style.color='var(--red)'}finally{setTimeout(tick,1000)}}tick();
+</script></body></html>
