@@ -1,11 +1,12 @@
 //! Timed, recorded market-data collection with an offline replay check.
 use crate::{
-    exchange, live_ticker, now_ms, replay, shutdown_signal, Event, LiveRun, MarketEvent, Quote,
-    RunSetup,
+    config::NewsConfig, exchange, live_ticker, news::Signal, now_ms, replay, shutdown_signal,
+    Config, Event, LiveRun, MarketEvent, Quote, RunSetup,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
@@ -89,6 +90,46 @@ struct Evidence {
     last_fresh_quote: Option<Quote>,
 }
 
+#[derive(Default)]
+struct NewsEvidence {
+    extracted: u64,
+    by_scope: BTreeMap<String, u64>,
+    statuses: BTreeMap<String, u64>,
+    timed_with_configured_models: u64,
+    last_timed_signal: Option<Value>,
+}
+
+impl NewsEvidence {
+    fn signal(&mut self, signal: &Signal, config: &NewsConfig) {
+        self.extracted += 1;
+        if let Some(t) = &signal.timing {
+            if signal.model == config.model
+                && signal.embedding_model == config.embedding_model
+                && !signal.source.trim().is_empty()
+                && 0 < t.discovered_ms
+                && t.discovered_ms <= t.embedded_ms
+                && t.embedded_ms <= t.analysis_started_ms
+                && t.analysis_started_ms <= signal.received_ms
+            {
+                self.timed_with_configured_models += 1;
+                self.last_timed_signal = Some(json!({
+                    "id":signal.id, "source":signal.source, "model":signal.model,
+                    "embedding_model":signal.embedding_model, "published_ms":signal.published_ms,
+                    "discovered_ms":t.discovered_ms, "embedded_ms":t.embedded_ms,
+                    "analysis_started_ms":t.analysis_started_ms, "received_ms":signal.received_ms,
+                }));
+            }
+        }
+    }
+
+    fn scope(&mut self, scope: &Value) {
+        *self
+            .by_scope
+            .entry(scope.as_str().unwrap_or("unmatched").to_owned())
+            .or_default() += 1;
+    }
+}
+
 impl Evidence {
     fn observe(&mut self, clock: i64, quote: Option<Quote>) {
         if let Some(quote) = quote {
@@ -111,6 +152,8 @@ impl Evidence {
 
 async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
     let initial = run.engine.snapshot();
+    let news_config = Config::parse(&run.setup_config)?.news;
+    let mut news = NewsEvidence::default();
     let mut evidence = Evidence::default();
     let mut ticker = live_ticker();
     let started = Instant::now();
@@ -140,11 +183,22 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
                 evidence.quote_events += 1;
             }
         }
+        let extracted = matches!(event, Event::Economic(_));
+        match &event {
+            Event::Economic(signal) => news.signal(signal, &news_config),
+            Event::NewsStatus(status) => *news.statuses.entry(status.clone()).or_default() += 1,
+            _ => {}
+        }
         run.step(event)?;
+        if extracted {
+            // Use the exposure assigned by the engine before the next signal arrives.
+            news.scope(&run.engine.snapshot()["last_signal_scope"]);
+        }
         evidence.observe(run.engine.clock(), run.engine.fresh_quote());
     };
     let elapsed = started.elapsed();
     let snapshot = run.engine.snapshot();
+    let feeds_at_stop = run.feed_health.borrow().clone();
     let directory = run.directory.clone();
     run.stop()
         .await
@@ -183,6 +237,17 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
     let completed = snapshot["calibration"]["completed"]
         .as_u64()
         .context("missing completed count")?;
+    let evaluations = snapshot["evaluation"]
+        .as_array()
+        .context("missing model evaluations")?;
+    let paired: Vec<_> = evaluations
+        .iter()
+        .map(|e| json!({"mode":e["mode"], "scores":e["paired"]}))
+        .collect();
+    let semantic = evaluations
+        .iter()
+        .find(|e| e["mode"] == "Semantic")
+        .context("missing semantic evaluation")?;
     Ok(json!({
         "paper_only":true, "exchange":snapshot["exchange"], "symbol":snapshot["symbol"],
         "collection_status":evidence.status(completed), "stop_reason":stop_reason,
@@ -196,6 +261,19 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
         "fresh_at_stop":snapshot["fresh"], "replay_matches":replayed["result"] == snapshot,
         "calibration":snapshot["calibration"], "paper_trials":snapshot["paper_trials"],
         "forecast_evidence":modes, "portfolios":portfolios,
+        "news_evidence":{
+            "enabled":news_config.enabled, "configured_model":news_config.model,
+            "configured_embedding_model":news_config.embedding_model,
+            "extracted_signals":news.extracted, "signals_by_assigned_exposure":news.by_scope,
+            "signals_with_configured_model_tags_and_ordered_timing":news.timed_with_configured_models,
+            "last_signal_with_qualified_timing":news.last_timed_signal,
+            "last_pipeline_status":snapshot["news_status"], "pipeline_status_events":news.statuses,
+            "configured_feed_count":news_config.feeds.len(), "feeds_at_stop":feeds_at_stop,
+            "retained_dominant_events_at_start":initial["calibration"]["semantic_events"],
+            "retained_dominant_events_at_stop":snapshot["calibration"]["semantic_events"],
+            "scored_semantic_forecasts":semantic["all"]["count"], "paired_evaluation":paired,
+            "paired_zero_drift":snapshot["baseline_evaluation"]["paired"],
+        },
     }))
 }
 
@@ -317,6 +395,69 @@ mod tests {
             run.recorder.as_mut().unwrap().event(at, &event)?;
             run.engine.step(at, event)?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn report_distinguishes_extracted_news_from_semantic_forecasts() -> Result<()> {
+        let (mut run, _market) = recorded_fixture()?;
+        let directory = run.directory.clone();
+        let config = Config::parse(&run.setup_config)?;
+        let now = now_ms();
+        let mut signal: Signal = serde_json::from_value(json!({
+            "id":"a", "source":"fixture.example", "published_ms":now-8, "received_ms":now-1,
+            "model":config.news.model, "embedding_model":config.news.embedding_model,
+            "relevance":0.8, "novelty":0.9,
+            "timing":{"discovered_ms":now-5,"embedded_ms":now-4,"analysis_started_ms":now-3},
+            "event":{"event":"monetary_policy","affected_entity":"Bitcoin", "severity":0.8,
+                "uncertainty":0.1, "expected_duration_hours":1.,
+                "effects":{"customer_demand":"increase","production_capacity":"unknown",
+                    "production_costs":"unknown","market_liquidity":"unknown",
+                    "financing_costs":"unknown","available_supply":"unknown"}}
+        }))?;
+        let (tx, rx) = mpsc::channel(8);
+        run.news_rx = rx;
+        tx.send(crate::news::NewsEvent::Signal(signal.clone()))
+            .await?;
+        signal.id = "b".into();
+        signal.event.affected_entity = "US economy".into();
+        signal.timing.as_mut().unwrap().embedded_ms = now + 5;
+        tx.send(crate::news::NewsEvent::Signal(signal.clone()))
+            .await?;
+        signal.id = "c".into();
+        signal.event.affected_entity = "unrelated".into();
+        signal.timing = None;
+        tx.send(crate::news::NewsEvent::Signal(signal)).await?;
+        tx.send(crate::news::NewsEvent::Status("local model ready"))
+            .await?;
+        let (_, feeds) = watch::channel(vec![crate::feeds::FeedHealth::default()]);
+        run.feed_health = feeds;
+        let report = collect(run, Duration::from_millis(100)).await?;
+        let news = &report["news_evidence"];
+        assert_eq!(report["replay_matches"], true);
+        assert_eq!(news["enabled"], true);
+        assert_eq!(news["extracted_signals"], 3);
+        assert_eq!(
+            news["signals_by_assigned_exposure"],
+            json!({"instrument":1,"macroeconomy":1,"unmatched":1})
+        );
+        assert_eq!(
+            news["signals_with_configured_model_tags_and_ordered_timing"],
+            1
+        );
+        assert_eq!(news["last_signal_with_qualified_timing"]["id"], "a");
+        assert_eq!(news["pipeline_status_events"]["local model ready"], 1);
+        assert_eq!(news["last_pipeline_status"], "local model ready");
+        assert_eq!(news["feeds_at_stop"][0]["status"], "waiting");
+        assert_eq!(news["retained_dominant_events_at_stop"], 0);
+        assert_eq!(news["scored_semantic_forecasts"], 0);
+        let paired = news["paired_evaluation"].as_array().unwrap();
+        assert_eq!(paired.len(), 3);
+        assert!(paired
+            .iter()
+            .all(|e| e["scores"]["count"] == 0 && e["scores"]["brier"].is_null()));
+        assert_eq!(news["paired_zero_drift"]["count"], 0);
+        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 

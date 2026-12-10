@@ -246,7 +246,7 @@ pub async fn run(
         _ = async {
             tokio::join!(
                 feeds::run(&client, &config.feeds, Duration::from_secs(config.poll_secs),
-                    max_age_ms, articles, feed_health),
+                    max_age_ms, config.include_recent_on_start, articles, feed_health),
                 filter_articles(&client, &config, filter, max_age_ms, raw, relevant, &out),
                 analyze_articles(&client, &config, max_age_ms, screened, &out),
             );

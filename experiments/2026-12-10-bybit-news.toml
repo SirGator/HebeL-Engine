@@ -1,0 +1,74 @@
+exchange = "bybit"
+# PAPER ONLY. All amounts are USDT; all percentage inputs ending in _bps are basis points.
+symbol = "BTCUSDT"
+book_ws = "wss://fstream.binance.com/public/ws/{symbol}@bookTicker"
+mark_ws = "wss://fstream.binance.com/market/ws/{symbol}@markPrice@1s"
+market_rest_url = "https://fapi.binance.com"
+listen = "127.0.0.1:8091"
+start_balance = 1000.0
+fee_bps = 5.0                  # per side, illustrative taker fee
+slippage_bps = 1.0             # per side, additional to actual bid/ask
+maintenance_bps = 40.0         # illustrative flat maintenance margin, not exchange tiers
+liquidation_fee_bps = 10.0     # illustrative
+latency_ms = 250
+stale_ms = 3500
+risk_fraction = 0.005         # planned loss / equity, not guaranteed maximum
+max_margin_fraction = 0.10
+max_drawdown_fraction = 0.20  # permanent entry halt for this session
+max_top_fraction = 0.25        # entry limited to this fraction of displayed top-of-book qty
+max_spread_bps = 8.0
+sample_notional = 500.0
+horizon_secs = 12
+sample_interval_secs = 14     # non-overlapping per candidate (approx. incl. latency)
+min_samples = 30
+min_edge_bps = 1.0
+confidence_z = 2.0            # minimum bootstrap uncertainty multiplier
+semantic_weight = 0.5         # weight of economic distance in Combined
+stop_bps = [10.0, 20.0, 40.0]
+take_bps = [20.0, 40.0, 80.0]
+leverage_grid = [1.0, 10.0, 50.0, 100.0, 200.0]
+trail_fraction = 0.0          # 0 disables; e.g. 0.5 retains half of favorable excursion
+
+[decision]
+block_windows = 2
+min_effective_blocks = 12.0
+family_alpha = 0.05
+max_liquidation_probability = 0.15
+max_cvar_fraction = 0.01
+max_scenario_loss_fraction = 0.02
+cost_stress_factor = 1.5
+max_notional = 500.0
+notional_grid = [50.0, 100.0, 250.0, 500.0]  # paper notional tested and used without resizing
+leverage_mode = "adaptive"
+fixed_leverage = 10.0
+
+[news]
+enabled = true
+feeds = [
+    { name = "Federal Reserve press", category = "Central banks", url = "https://www.federalreserve.gov/feeds/press_all.xml" },
+    { name = "Federal Reserve speeches", category = "Central banks", url = "https://www.federalreserve.gov/feeds/speeches.xml" },
+    { name = "ECB", category = "Central banks", url = "https://www.ecb.europa.eu/rss/press.html" },
+    { name = "US Bureau of Labor Statistics", category = "Macroeconomy", url = "https://www.bls.gov/feed/bls_latest.rss" },
+    { name = "US Bureau of Economic Analysis", category = "Macroeconomy", url = "https://apps.bea.gov/rss/rss.xml" },
+    { name = "SEC press releases", category = "Regulation", url = "https://www.sec.gov/news/pressreleases.rss" },
+    { name = "US Federal Register", category = "Regulation", url = "https://www.govinfo.gov/rss/fr.xml" },
+    { name = "Kraken market status", category = "Crypto infrastructure", url = "https://status.kraken.com/history.rss" },
+    { name = "Cointelegraph", category = "Crypto news", url = "https://cointelegraph.com/rss" },
+    { name = "The Block", category = "Crypto news", url = "https://www.theblock.co/rss.xml" },
+    { name = "Decrypt", category = "Crypto news", url = "https://decrypt.co/feed" },
+    { name = "Yahoo Finance BTC-USD", category = "Crypto news", url = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=BTC-USD&region=US&lang=en-US" },
+]
+poll_secs = 30
+max_age_secs = 3600
+include_recent_on_start = true
+ollama_url = "http://127.0.0.1:11434/api/chat"
+model = "qwen2.5:7b"
+embedding_model = "qwen3-embedding:0.6b"
+embedding_min_similarity = 0.35
+topics = ["monetary policy, inflation, interest rates, financing costs and economic activity", "cryptocurrency regulation, digital asset demand, supply and market liquidity"]
+max_items_per_poll = 2        # Qwen attempts in each rolling poll_secs window
+
+[news.exposures.BTCUSDT]
+instrument = ["BTC", "Bitcoin", "BTC/USD", "BTC/USDT", "Bitcoin network"]
+related_market = ["cryptocurrency market", "crypto market", "digital assets", "digital asset market", "Kraken", "Kraken Digital Asset Exchange"]
+macroeconomy = ["US economy", "United States", "Federal Reserve", "FOMC", "US Bureau of Labor Statistics", "BLS", "US Bureau of Economic Analysis", "Bureau of Economic Analysis", "BEA", "European Central Bank", "ECB", "euro area"]

@@ -224,11 +224,11 @@ impl SeenArticles {
 struct Source {
     health: FeedHealth,
     validators: Validators,
-    seeded: bool,
+    skip_initial_entries: bool,
 }
 
 impl Source {
-    fn new(feed: &FeedConfig) -> Self {
+    fn new(feed: &FeedConfig, include_recent_on_start: bool) -> Self {
         let (name, category) = feed.descriptor();
         Self {
             health: FeedHealth {
@@ -237,7 +237,7 @@ impl Source {
                 ..FeedHealth::default()
             },
             validators: Validators::default(),
-            seeded: false,
+            skip_initial_entries: !include_recent_on_start,
         }
     }
 
@@ -261,7 +261,7 @@ impl Source {
                 self.health.dated_entries = Some(articles.len());
                 for article in articles {
                     let id = article.id;
-                    if !self.seeded {
+                    if self.skip_initial_entries {
                         seen.remember(id);
                     } else if !seen.ids.contains(&id)
                         && is_current(article.published_ms, now, max_age_ms)
@@ -274,7 +274,7 @@ impl Source {
                         seen.remember(id);
                     }
                 }
-                self.seeded = true;
+                self.skip_initial_entries = false;
                 // Fetch the body again after backpressure so a 304 cannot hide unqueued entries.
                 self.validators = if self.health.deferred {
                     Validators::default()
@@ -311,6 +311,7 @@ pub async fn run(
     feeds: &[FeedConfig],
     period: Duration,
     max_age_ms: i64,
+    include_recent_on_start: bool,
     out: mpsc::Sender<Article>,
     health: watch::Sender<Vec<FeedHealth>>,
 ) {
@@ -318,6 +319,7 @@ pub async fn run(
         feeds,
         period,
         max_age_ms,
+        include_recent_on_start,
         out,
         health,
         |url, cache| async move { download(client, &url, cache).await },
@@ -329,6 +331,7 @@ async fn collect<F, Fut>(
     feeds: &[FeedConfig],
     period: Duration,
     max_age_ms: i64,
+    include_recent_on_start: bool,
     out: mpsc::Sender<Article>,
     health: watch::Sender<Vec<FeedHealth>>,
     fetch: F,
@@ -338,7 +341,10 @@ async fn collect<F, Fut>(
 {
     let mut schedule = interval(period);
     schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut sources: Vec<_> = feeds.iter().map(Source::new).collect();
+    let mut sources: Vec<_> = feeds
+        .iter()
+        .map(|feed| Source::new(feed, include_recent_on_start))
+        .collect();
     health.send_replace(sources.iter().map(|source| source.health.clone()).collect());
     let mut seen = SeenArticles::default();
     while !out.is_closed() {
@@ -454,9 +460,35 @@ mod tests {
     }
 
     #[test]
+    fn initial_feed_can_queue_recent_entries_once_with_original_timestamps() {
+        let feed = FeedConfig::Url("https://example.test/news".into());
+        let mut source = Source::new(&feed, true);
+        let (output, mut received) = mpsc::channel(4);
+        let mut seen = SeenArticles::default();
+        let now = 100_000;
+        for offset in [0, 100] {
+            let entries = vec![
+                article(1, now - 1_001),
+                article(2, now - 500),
+                article(3, now + 60_000),
+            ];
+            source.record(
+                poll(now + offset, changed(entries)),
+                &mut seen,
+                &output,
+                1000,
+                now + offset,
+            );
+        }
+        let first = received.try_recv().unwrap();
+        assert_eq!((first.id, first.published_ms), (2, now - 500));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
     fn keeps_unqueued_articles_visible_on_the_next_poll_and_resets_failures_on_304() {
         let (output, mut received) = mpsc::channel(1);
-        let mut source = Source::new(&FeedConfig::Url("https://example.test".into()));
+        let mut source = Source::new(&FeedConfig::Url("https://example.test".into()), false);
         let mut seen = SeenArticles::default();
         source.record(
             poll(1000, changed(vec![article(1, 1000)])),
@@ -533,7 +565,15 @@ mod tests {
                 changed(Vec::new())
             }
         };
-        let collector = collect(&feeds, Duration::from_secs(60), 1000, out, health, fetch);
+        let collector = collect(
+            &feeds,
+            Duration::from_secs(60),
+            1000,
+            false,
+            out,
+            health,
+            fetch,
+        );
         let check = async {
             loop {
                 view.changed().await.unwrap();
@@ -571,7 +611,15 @@ mod tests {
                 changed(vec![article(id, now_ms())])
             }
         };
-        let collector = collect(&feeds, Duration::from_millis(10), 1000, out, health, fetch);
+        let collector = collect(
+            &feeds,
+            Duration::from_millis(10),
+            1000,
+            false,
+            out,
+            health,
+            fetch,
+        );
         tokio::select! {
             _ = collector => panic!("collector stopped unexpectedly"),
             result = tokio::time::timeout(Duration::from_secs(2), polled_again.notified()) => {

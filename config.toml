@@ -49,7 +49,7 @@ feeds = [
     { name = "ECB", category = "Central banks", url = "https://www.ecb.europa.eu/rss/press.html" },
     { name = "US Bureau of Labor Statistics", category = "Macroeconomy", url = "https://www.bls.gov/feed/bls_latest.rss" },
     { name = "US Bureau of Economic Analysis", category = "Macroeconomy", url = "https://apps.bea.gov/rss/rss.xml" },
-    { name = "SEC press releases", category = "Regulation", url = "https://www.sec.gov/rss/news/press.xml" },
+    { name = "SEC press releases", category = "Regulation", url = "https://www.sec.gov/news/pressreleases.rss" },
     { name = "US Federal Register", category = "Regulation", url = "https://www.govinfo.gov/rss/fr.xml" },
     { name = "Kraken market status", category = "Crypto infrastructure", url = "https://status.kraken.com/history.rss" },
 ]

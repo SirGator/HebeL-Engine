@@ -120,6 +120,8 @@ pub struct NewsConfig {
     pub feeds: Vec<FeedConfig>,
     pub poll_secs: u64,
     pub max_age_secs: i64,
+    #[serde(default)]
+    pub include_recent_on_start: bool,
     pub ollama_url: String,
     pub model: String,
     pub max_items_per_poll: usize,
