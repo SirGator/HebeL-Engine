@@ -596,7 +596,11 @@ struct ScoredPlan {
     plan: Plan,
     stats: Stats,
     growth: Estimate,
-    risk: Limits,
+    effective_blocks: f64,
+    cvar99: f64,
+    worst_loss: f64,
+    hit_blocks: usize,
+    exposed_blocks: usize,
 }
 
 struct Sampling {
@@ -714,7 +718,6 @@ struct ExecutionEvidence<'a> {
     min_effective_blocks: f64,
     equity: f64,
     min_fills: u64,
-    liquidation_alpha: f64,
 }
 
 impl ExecutionEvidence<'_> {
@@ -758,19 +761,15 @@ impl ExecutionEvidence<'_> {
         }
         let growth = bootstrap.add(&blocks);
         let (cvar99, worst_loss) = decision::tail_losses(&mut losses);
-        let hits = blocks.iter().filter(|block| block.liquidated).count();
-        let liquidation_upper =
-            decision::liquidation_upper(hits, exposures.len(), self.liquidation_alpha);
         Some(ScoredPlan {
             plan,
             stats,
             growth,
-            risk: Limits {
-                effective_blocks,
-                cvar99,
-                worst_loss,
-                liquidation_upper,
-            },
+            effective_blocks,
+            cvar99,
+            worst_loss,
+            hit_blocks: blocks.iter().filter(|block| block.liquidated).count(),
+            exposed_blocks: exposures.len(),
         })
     }
 }
@@ -1232,9 +1231,18 @@ impl Model {
         }
         let arm_alpha = c.decision.family_alpha / (2 * Mode::ALL.len()) as f64;
         let liquidation_alpha = arm_alpha / plans.len() as f64;
-        if decision::liquidation_upper(0, sizes.len(), liquidation_alpha)
-            > c.decision.max_liquidation_probability
-        {
+        let mut liquidation_checks = std::collections::BTreeMap::new();
+        let mut liquidation_allowed = |hits, blocks| {
+            *liquidation_checks.entry((hits, blocks)).or_insert_with(|| {
+                decision::liquidation_allowed(
+                    hits,
+                    blocks,
+                    c.decision.max_liquidation_probability,
+                    liquidation_alpha,
+                )
+            })
+        };
+        if !liquidation_allowed(0, sizes.len()) {
             result.reason = "insufficient time blocks to bound liquidation risk";
             return result;
         }
@@ -1244,7 +1252,6 @@ impl Model {
             min_effective_blocks: c.decision.min_effective_blocks,
             equity,
             min_fills: c.min_samples,
-            liquidation_alpha,
         };
         let Some(mut bootstrap) = Bootstrap::new(&sizes, arm_alpha) else {
             result.reason = "insufficient bootstrap draws for the growth bound";
@@ -1263,16 +1270,21 @@ impl Model {
 
         let critical = bootstrap.critical(c.confidence_z);
         result.reason = "tail-loss or liquidation limit";
+        let mut liquidation_blocked_edge = false;
         for candidate in candidates {
             let ScoredPlan {
                 plan,
                 stats,
                 growth,
-                risk,
+                effective_blocks,
+                cvar99,
+                worst_loss,
+                hit_blocks,
+                exposed_blocks,
             } = candidate;
-            if risk.cvar99 > c.decision.max_cvar_fraction
-                || risk.worst_loss > c.decision.max_scenario_loss_fraction
-                || risk.liquidation_upper > c.decision.max_liquidation_probability
+            if cvar99 > c.decision.max_cvar_fraction
+                || worst_loss > c.decision.max_scenario_loss_fraction
+                || !liquidation_allowed(0, exposed_blocks)
             {
                 continue;
             }
@@ -1283,12 +1295,25 @@ impl Model {
                 continue;
             }
             if result.choice.is_none_or(|old| score > old.score) {
+                if !liquidation_allowed(hit_blocks, exposed_blocks) {
+                    liquidation_blocked_edge = true;
+                    continue;
+                }
                 result.choice = Some(Choice {
                     plan,
                     stats,
                     lower_bps,
                     score,
-                    risk: Some(risk),
+                    risk: Some(Limits {
+                        effective_blocks,
+                        cvar99,
+                        worst_loss,
+                        liquidation_upper: decision::liquidation_upper(
+                            hit_blocks,
+                            exposed_blocks,
+                            liquidation_alpha,
+                        ),
+                    }),
                 });
             }
         }
@@ -1299,6 +1324,8 @@ impl Model {
                 "Short"
             };
             result.reason = "positive corrected log-growth edge";
+        } else if liquidation_blocked_edge {
+            result.reason = "tail-loss or liquidation limit";
         }
         result
     }
@@ -1744,6 +1771,60 @@ mod tests {
             batches[3],
             digest.finish()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_positive_edge_obeys_the_exact_dyadic_liquidation_boundary() -> Result<()> {
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.min_samples = 12;
+        c.decision.leverage_mode = LeverageMode::Fixed;
+        c.decision.notional_grid = vec![100., 250.];
+        c.stop_bps = vec![10.];
+        c.take_bps = vec![20.];
+        c.decision.max_liquidation_probability = 0.5;
+        // Four plans, two risk families and three modes. At cap 1/2,
+        // P(H ≤ 1) = (1 + 15)/2^15 = 1/2048 for fifteen exposed blocks.
+        assert_eq!(candidate_plans(&c).count(), 4);
+        c.decision.family_alpha = 24. / 2048.;
+        let query = context(0.1, 0.1, 123);
+        let mut model = Model::default();
+        for i in 0..15 {
+            let scenarios = candidate_plans(&c)
+                .map(|plan| {
+                    let hit = i == 0 && plan.notional == 250.;
+                    let outcome = CandidateOutcome {
+                        bps: if hit || plan.side == Side::Short {
+                            -200.
+                        } else {
+                            2000.
+                        },
+                        filled: true,
+                        liquidated: hit,
+                    };
+                    Some(Scenario {
+                        normal: outcome,
+                        stressed: outcome,
+                    })
+                })
+                .collect();
+            model.store(Observation {
+                context: query,
+                path: [2.; PATH_STEPS],
+                started_ms: Some(i * 130_000),
+                scenarios: Some(scenarios),
+            });
+        }
+        let choose = |c: &Config| {
+            model
+                .assess(Mode::Technical, query, quote(100., 10_000_000), 1000., c)
+                .choice
+                .unwrap()
+                .plan
+        };
+        assert_eq!(choose(&c).notional, 250.);
+        c.decision.family_alpha = c.decision.family_alpha.next_down();
+        assert_eq!(choose(&c).notional, 100.);
         Ok(())
     }
 

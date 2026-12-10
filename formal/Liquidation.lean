@@ -172,6 +172,20 @@ theorem upper_bound_coverage {p alpha : Rat} (hp : 0 ≤ p) (hq : p ≤ 1) (ha :
   · grind only
   · exact decide_eq_true (Rat.le_trans (cdf_antitone hu (Rat.le_of_lt above) hq n k) tail)
 
+/-- A conservative CDF at the configured cap also controls false acceptance.
+The numerical implementation only needs an upper bound on the exact CDF;
+it need not compute an inverse accurate to the last bit. -/
+theorem conservative_gate_level {cap p alpha : Rat} (hc : 0 ≤ cap) (unsafeCap : cap < p)
+    (hp : p ≤ 1) (ha : 0 ≤ alpha) (n : Nat) (surrogate : Nat → Rat)
+    (up : ∀ k, cdf (binomial cap n) k ≤ surrogate k) :
+    eventMass (binomial p n) (fun k => decide (surrogate k ≤ alpha)) ≤ alpha := by
+  have pos := Rat.le_trans hc (Rat.le_of_lt unsafeCap)
+  apply Rat.le_trans _ (binomial_test_level pos hp ha n)
+  apply eventMass_mono (binomial_nonneg pos hp n)
+  intro k accepted
+  exact decide_eq_true (Rat.le_trans (cdf_antitone hc (Rat.le_of_lt unsafeCap) hp n k)
+    (Rat.le_trans (up k) (of_decide_eq_true accepted)))
+
 private theorem zero_cdf_step (p : Rat) (xs : List Rat) (h : xs ≠ []) :
     cdf (addBlock p 0 xs) 0 = (1-p) * cdf xs 0 := by
   cases xs with
