@@ -121,6 +121,8 @@ Die Lean-Modelle rechnen mit ganzen und rationalen Zahlen. Rust verwendet für R
 
 ## Kurse aufzeichnen und den Vergleich wiederholen
 
+Der Markttest vom 10. Dezember 2026 vergleicht Richtungsprognosen mit einer Null-Drift-Referenz und dokumentiert die virtuellen Konten für BTCUSDT und ETHUSDT. [Ergebnisse und Replay-Prüfsummen](experiments/2026-12-10-bybit.md)
+
 ```bash
 cargo run --release -- --record
 # Nach dem Lauf mit Strg+C stoppen und SESSION durch den ausgegebenen Verzeichnisnamen ersetzen.
