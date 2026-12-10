@@ -134,23 +134,19 @@ struct Scores {
 }
 
 impl Scores {
-    fn record(&mut self, forecast: Prediction, path: Path, compare_intervals: bool) {
+    fn record(&mut self, forecast: Prediction, path: Path, compare_intervals: bool) -> f64 {
         let last = PATH_STEPS - 1;
         let outcome = path[last];
-        let category = direction(outcome);
         self.n += 1;
-        self.brier_sum += forecast
-            .probabilities
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p - f64::from(i == category)).powi(2))
-            .sum::<f64>();
+        let brier = forecast.brier(outcome);
+        self.brier_sum += brier;
         let raw = forecast.raw[last];
         self.covered += u64::from(raw.miss(outcome) == 0.);
         if let Some(adjusted) = forecast.adjusted.filter(|_| compare_intervals) {
             self.interval_comparison
                 .record(raw, adjusted[last], outcome);
         }
+        brier
     }
 
     fn summary(self) -> ScoreSummary {
@@ -210,9 +206,45 @@ pub struct ScoreSummary {
     pub interval_comparison: Option<IntervalSummary>,
 }
 
+// Each mode has its own forecast availability. Accumulate both losses on
+// precisely the same completed windows before calculating relative skill.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct MatchedBrier {
+    count: u64,
+    model_sum: f64,
+    reference_sum: f64,
+}
+
+impl MatchedBrier {
+    fn record(&mut self, model_loss: f64, reference_loss: f64) {
+        self.count += 1;
+        self.model_sum += model_loss;
+        self.reference_sum += reference_loss;
+    }
+
+    fn summary(self) -> Option<ReferenceComparison> {
+        (self.count > 0).then(|| ReferenceComparison {
+            count: self.count,
+            model_brier: self.model_sum / self.count as f64,
+            reference_brier: self.reference_sum / self.count as f64,
+            brier_skill: (self.reference_sum > 0.)
+                .then(|| 1. - self.model_sum / self.reference_sum),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ReferenceComparison {
+    pub count: u64,
+    pub model_brier: f64,
+    pub reference_brier: f64,
+    pub brier_skill: Option<f64>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Evaluation {
     pub mode: Mode,
+    pub vs_zero_drift: Option<ReferenceComparison>,
     pub all: ScoreSummary,
     pub paired: ScoreSummary,
 }
@@ -271,6 +303,17 @@ struct Prediction {
     probabilities: [f64; 3],
     raw: [Quantile; PATH_STEPS],
     adjusted: Option<[Quantile; PATH_STEPS]>,
+}
+
+impl Prediction {
+    fn brier(self, terminal_return: f64) -> f64 {
+        let category = direction(terminal_return);
+        self.probabilities
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p - f64::from(i == category)).powi(2))
+            .sum()
+    }
 }
 
 fn direction(return_bps: f64) -> usize {
@@ -540,6 +583,8 @@ struct Sampling {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Baseline {
+    #[serde(default)]
+    by_mode: [MatchedBrier; 3],
     calibration: CalibrationWindow,
     all: Scores,
     paired: Scores,
@@ -706,6 +751,7 @@ impl Model {
         self.discarded = 0;
         self.scores = [Scores::default(); 3];
         self.paired_scores = [Scores::default(); 3];
+        self.baseline.by_mode = [MatchedBrier::default(); 3];
         self.baseline.all = Scores::default();
         self.baseline.paired = Scores::default();
         self
@@ -766,6 +812,7 @@ impl Model {
         if !scoped_history {
             // Previous semantic forecasts used an unscoped aggregate with no event identity.
             for mode in [Mode::Semantic, Mode::Combined] {
+                baseline.by_mode[mode.index()] = MatchedBrier::default();
                 saved.scores[mode.index()] = Scores::default();
                 saved.calibration[mode.index()] = CalibrationWindow::default();
             }
@@ -860,6 +907,7 @@ impl Model {
     pub fn evaluation(&self) -> [Evaluation; 3] {
         Mode::ALL.map(|mode| Evaluation {
             mode,
+            vs_zero_drift: self.baseline.by_mode[mode.index()].summary(),
             all: self.scores[mode.index()].summary(),
             paired: self.paired_scores[mode.index()].summary(),
         })
@@ -1022,9 +1070,14 @@ impl Model {
             .iter()
             .chain([&sample.baseline])
             .all(|prediction| prediction.is_some_and(|p| p.adjusted.is_some()));
+        let outcome = sample.path[PATH_STEPS - 1];
+        let reference_brier = sample.baseline.map(|reference| reference.brier(outcome));
         for (i, prediction) in sample.predictions.into_iter().enumerate() {
             if let Some(prediction) = prediction {
-                self.scores[i].record(prediction, sample.path, true);
+                let model_brier = self.scores[i].record(prediction, sample.path, true);
+                if let Some(reference) = reference_brier {
+                    self.baseline.by_mode[i].record(model_brier, reference);
+                }
                 if paired {
                     self.paired_scores[i].record(prediction, sample.path, adjusted_paired);
                 }
@@ -1410,6 +1463,7 @@ mod tests {
             paired_scores: scores,
             calibration: std::array::from_fn(|_| window.clone()),
             baseline: Baseline {
+                by_mode: [MatchedBrier::default(); 3],
                 all: scores[0],
                 paired: scores[0],
                 calibration: window,
@@ -1669,6 +1723,56 @@ mod tests {
         let restored = Model::resume(serde_json::from_str(&snapshot)?, &c)?;
         assert_eq!(restored.observations(), 3);
         assert_eq!(restored.evaluation()[0].paired.count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_drift_comparison_uses_each_modes_own_completed_windows() -> Result<()> {
+        let mut c = Config::parse(include_str!("../config.toml"))?;
+        c.min_samples = 2;
+        c.horizon_secs = 8;
+        c.sample_interval_secs = 10;
+        c.latency_ms = 0;
+        let mut model = Model::default();
+        let mut technical = context(0.5, 0.8, 1);
+        technical.semantic = None;
+        for i in 0..4 {
+            let start = 1_000_000 + i * 10_000;
+            model.maybe_sample(technical, quote(100., start), start, &c);
+            if i == 3 {
+                model.discard_inflight();
+                break;
+            }
+            for step in 1..=5 {
+                let t = start + step * 2000;
+                model.advance(quote(100. + step as f64 * 0.1, t), t, &c);
+            }
+        }
+        let saved = serde_json::to_value(model.into_checkpoint())?;
+        let restored = Model::resume(serde_json::from_value(saved.clone())?, &c)?;
+        let evaluation = restored.evaluation();
+        assert_eq!(evaluation[0].paired.count, 0);
+        for i in [0, 2] {
+            let comparison = evaluation[i].vs_zero_drift.unwrap();
+            assert_eq!(comparison.count, 1);
+            assert_eq!(comparison.model_brier, 0.);
+            assert_eq!(comparison.reference_brier, 0.5);
+            assert_eq!(comparison.brier_skill, Some(1.));
+        }
+        assert!(evaluation[1].vs_zero_drift.is_none());
+        assert!(restored.warm_start().evaluation()[0]
+            .vs_zero_drift
+            .is_none());
+
+        // Older checkpoints have evaluated windows but no matched reference sums.
+        let mut older = saved;
+        older["baseline"].as_object_mut().unwrap().remove("by_mode");
+        let prior = Model::resume(serde_json::from_value(older)?, &c)?.evaluation();
+        assert_eq!(prior[0].all.count, 1);
+        assert!(prior[0].vs_zero_drift.is_none());
+        let mut perfect_reference = MatchedBrier::default();
+        perfect_reference.record(0.25, 0.);
+        assert!(perfect_reference.summary().unwrap().brier_skill.is_none());
         Ok(())
     }
 

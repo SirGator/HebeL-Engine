@@ -87,7 +87,7 @@
 <section class="split">
 <div class="panel"><h2>Forecast comparison</h2>
 <div class="tablewrap"><table>
-<thead><tr><th>Variant</th><th>Paired forecasts</th><th>Brier score</th><th>Paired intervals</th><th>Coverage raw / adjusted</th><th>Interval score raw / adjusted</th></tr></thead>
+<thead><tr><th>Variant</th><th title="Relative reduction in Brier loss on this variant’s windows with a reference forecast. Positive is better.">Brier skill vs zero drift (pairs)</th><th>All-variant pairs</th><th>Paired Brier score</th><th>Paired intervals</th><th>Coverage raw / adjusted</th><th>Interval score raw / adjusted</th></tr></thead>
 <tbody id="evaluation"></tbody>
 </table></div></div>
 <div class="panel"><h2>Market indicators</h2><div class="signal" id="indicators">Waiting for quotes</div></div>
@@ -284,7 +284,9 @@ function render(s) {
     tableRows('evaluation', [...variants, 'Zero drift'].map(mode => {
         const item = mode === 'Zero drift' ? s.baseline_evaluation : (s.evaluation || []).find(entry => entry.mode === mode);
         const paired = item?.paired, interval = paired?.interval_comparison;
-        return [mode, paired?.count ?? 0, num(paired?.brier, 3), interval?.count ?? 0,
+        const ref = item?.vs_zero_drift;
+        return [mode, ref ? `${pct(ref.brier_skill)} (${ref.count})` : '—',
+            paired?.count ?? 0, num(paired?.brier, 3), interval?.count ?? 0,
             interval ? `${pct(interval.raw_coverage80)} / ${pct(interval.adjusted_coverage80)}` : '—',
             interval ? `${num(interval.raw_interval_score_bps)} / ${num(interval.adjusted_interval_score_bps)}` : '—'];
     }));

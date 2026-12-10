@@ -98,6 +98,8 @@ Für jeden der vier Prognosezeitpunkte misst die Engine den Abstand des beobacht
 
 Der Vergleich enthält eine Null-Drift-Referenz, die beobachtete Kurspfade mit ihren gespiegelten Pfaden kombiniert. Die Referenz eröffnet keine Positionen. Die gepaarte Intervallauswertung berücksichtigt ausschließlich gemeinsame Fenster mit angepassten Intervallen für alle drei Varianten und die Referenz. Sie zeigt die Abdeckung und den Intervallscore für Rohband und angepasstes Band auf denselben Fenstern. Der Intervallscore bewertet sowohl die Breite als auch die Größe verfehlter Grenzen. Niedrigere Werte sind besser. [Intervallscore](https://sites.stat.washington.edu/raftery/Research/PDF/Gneiting2007jasa.pdf#page=13)
 
+Unter `result.evaluation[].vs_zero_drift` vergleicht der Replay-Bericht jede Variante zusätzlich auf ihren eigenen gemeinsamen Fenstern mit der vorab berechneten Referenz. Dadurch kann das Dashboard auch bei deaktivierten Nachrichten den technischen Brier Skill Score anzeigen. Er beträgt `1 − Summe der Modellverluste / Summe der Referenzverluste`. Positive Werte bedeuten geringeren Brier-Verlust, negative Werte höheren. Das Feld ist bei null gemeinsamen Fenstern leer. Bei perfekter Referenz bleibt nur der relative Skill leer. Alte Checkpoints sammeln dieses neue Kennzahlenpaar ab der Fortsetzung.
+
 ### Stochastische Eigenschaften mit Lean prüfen
 
 ```bash
