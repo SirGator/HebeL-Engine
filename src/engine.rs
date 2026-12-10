@@ -192,6 +192,7 @@ impl Engine {
                 "pending":model.pending(), "observations":model.observations(),
                 "semantic_events":model.semantic_observations(), "min_samples":self.config.min_samples,
             },
+            "paper_trials":model.trial_coverage,
             "assessments":self.assessments, "evaluation":model.evaluation(),
             "baseline_evaluation":model.baseline_evaluation(), "portfolios":portfolios,
         })

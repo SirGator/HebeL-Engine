@@ -286,6 +286,36 @@ struct Scenario {
     stressed: CandidateOutcome,
 }
 
+/// Paper execution tests on completed market windows. A pair is the same plan
+/// under normal and stressed costs; several pairs can share one price path.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub struct TrialCoverage {
+    windows: u64,
+    complete_pairs: u64,
+    incomplete_pairs: u64,
+    normal_fills: u64,
+    stressed_fills: u64,
+    normal_liquidations: u64,
+    stressed_liquidations: u64,
+}
+
+impl TrialCoverage {
+    fn record(&mut self, scenarios: &[Option<Scenario>]) {
+        self.windows += 1;
+        for scenario in scenarios {
+            let Some(s) = scenario else {
+                self.incomplete_pairs += 1;
+                continue;
+            };
+            self.complete_pairs += 1;
+            self.normal_fills += u64::from(s.normal.filled);
+            self.stressed_fills += u64::from(s.stressed.filled);
+            self.normal_liquidations += u64::from(s.normal.liquidated);
+            self.stressed_liquidations += u64::from(s.stressed.liquidated);
+        }
+    }
+}
+
 type Path = [f64; PATH_STEPS];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -599,6 +629,7 @@ pub struct Model {
     pub completed: u64,
     pub rejected: u64,
     pub discarded: u64,
+    pub trial_coverage: TrialCoverage,
     scores: [Scores; 3],
     paired_scores: [Scores; 3],
     calibration: [CalibrationWindow; 3],
@@ -616,6 +647,8 @@ pub struct ModelCheckpoint {
     completed: u64,
     rejected: u64,
     discarded: u64,
+    #[serde(default)]
+    trial_coverage: TrialCoverage,
     scores: [Scores; 3],
     paired_scores: [Scores; 3],
     #[serde(default)]
@@ -749,6 +782,7 @@ impl Model {
         self.completed = 0;
         self.rejected = 0;
         self.discarded = 0;
+        self.trial_coverage = TrialCoverage::default();
         self.scores = [Scores::default(); 3];
         self.paired_scores = [Scores::default(); 3];
         self.baseline.by_mode = [MatchedBrier::default(); 3];
@@ -766,6 +800,7 @@ impl Model {
             completed: self.completed,
             rejected: self.rejected,
             discarded: self.discarded,
+            trial_coverage: self.trial_coverage,
             scores: self.scores,
             paired_scores: self.paired_scores,
             calibration: self.calibration,
@@ -848,6 +883,7 @@ impl Model {
             completed: saved.completed,
             rejected: saved.rejected,
             discarded: saved.discarded,
+            trial_coverage: saved.trial_coverage,
             scores: saved.scores,
             paired_scores: saved.paired_scores,
             calibration: saved.calibration,
@@ -1094,6 +1130,7 @@ impl Model {
             self.baseline.calibration.update(prediction, sample.path);
         }
         let scenarios: Vec<_> = sample.trials.iter().map(Trials::result).collect();
+        self.trial_coverage.record(&scenarios);
         self.rejected += scenarios
             .iter()
             .filter(|s| s.is_none_or(|s| !s.normal.filled))
@@ -1271,6 +1308,48 @@ impl Model {
 mod tests {
     use super::*;
     use crate::market::{Book, Mark};
+
+    #[test]
+    fn paper_trial_counts_distinguish_cost_scenarios_incomplete_and_rejected_entries() {
+        let rejected = CandidateOutcome::default();
+        let fill = CandidateOutcome {
+            filled: true,
+            ..rejected
+        };
+        let liquidation = CandidateOutcome {
+            liquidated: true,
+            ..fill
+        };
+        let mut totals = TrialCoverage::default();
+        totals.record(&[
+            Some(Scenario {
+                normal: fill,
+                stressed: liquidation,
+            }),
+            None,
+            Some(Scenario {
+                normal: rejected,
+                stressed: rejected,
+            }),
+        ]);
+        totals.record(&[Some(Scenario {
+            normal: fill,
+            stressed: rejected,
+        })]);
+        assert_eq!(
+            (
+                totals.windows,
+                totals.complete_pairs,
+                totals.incomplete_pairs
+            ),
+            (2, 3, 1)
+        );
+        assert_eq!((totals.normal_fills, totals.stressed_fills), (2, 1));
+        assert_eq!(
+            (totals.normal_liquidations, totals.stressed_liquidations),
+            (0, 1)
+        );
+    }
 
     #[test]
     fn forecasts_match_exact_lean_examples() -> Result<()> {
@@ -1809,6 +1888,11 @@ mod tests {
         }
         let saved = serde_json::to_value(model.into_checkpoint())?;
         let restored = Model::resume(serde_json::from_value(saved.clone())?, &c)?;
+        assert_eq!(restored.trial_coverage.windows, 3);
+        assert_eq!(
+            restored.trial_coverage.complete_pairs + restored.trial_coverage.incomplete_pairs,
+            3 * candidate_plans(&c).count() as u64
+        );
         let evaluation = restored.evaluation();
         assert_eq!(evaluation[0].paired.count, 0);
         for i in [0, 2] {
@@ -1819,12 +1903,13 @@ mod tests {
             assert_eq!(comparison.brier_skill, Some(1.));
         }
         assert!(evaluation[1].vs_zero_drift.is_none());
-        assert!(restored.warm_start().evaluation()[0]
-            .vs_zero_drift
-            .is_none());
+        let warm = restored.warm_start();
+        assert_eq!(warm.trial_coverage.windows, 0);
+        assert!(warm.evaluation()[0].vs_zero_drift.is_none());
 
         // Older checkpoints have evaluated windows but no matched reference sums.
         let mut older = saved;
+        older.as_object_mut().unwrap().remove("trial_coverage");
         older["baseline"].as_object_mut().unwrap().remove("by_mode");
         let prior = Model::resume(serde_json::from_value(older)?, &c)?.evaluation();
         assert_eq!(prior[0].all.count, 1);

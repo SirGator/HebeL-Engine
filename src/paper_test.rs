@@ -153,6 +153,10 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
                 "forecast_available_at_last_assessment": assessment.is_some_and(|a| !a["forecast"].is_null()),
                 "scored_windows": evaluation["all"]["count"],
                 "paired_scored_windows": evaluation["paired"]["count"],
+                "vs_zero_drift": evaluation["vs_zero_drift"],
+                "interval_comparison": evaluation["all"]["interval_comparison"],
+                "last_decision_reason": assessment.map(|a| &a["reason"]),
+                "effective_blocks": assessment.map(|a| &a["effective_blocks"]),
             })
         })
         .collect();
@@ -178,7 +182,8 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
         "quote_events":evidence.quote_events, "first_fresh_ms":evidence.first_fresh_ms,
         "last_fresh_ms":evidence.last_fresh_ms, "last_fresh_quote":evidence.last_fresh_quote,
         "fresh_at_stop":snapshot["fresh"], "replay_matches":replayed["result"] == snapshot,
-        "calibration":snapshot["calibration"], "forecast_evidence":modes, "portfolios":portfolios,
+        "calibration":snapshot["calibration"], "paper_trials":snapshot["paper_trials"],
+        "forecast_evidence":modes, "portfolios":portfolios,
     }))
 }
 
@@ -305,6 +310,7 @@ mod tests {
         let (_, _, saved) = Experiment::resume(Checkpoint::read(&directory)?)?;
         assert_eq!(saved.model.pending(), 0);
         assert_eq!(saved.model.discarded, 1);
+        assert_eq!(report["paper_trials"]["windows"], 1);
         assert_eq!(report["portfolios"].as_array().unwrap().len(), 3);
         assert!(report["forecast_evidence"]
             .as_array()
