@@ -1,7 +1,7 @@
 //! Timed, recorded market-data collection with an offline replay check.
 use crate::{
-    exchange, live_ticker, read_config, replay, shutdown_signal, Event, Experiment, LiveRun,
-    MarketEvent, Quote, RunSetup,
+    exchange, live_ticker, now_ms, replay, shutdown_signal, Event, LiveRun, MarketEvent, Quote,
+    RunSetup,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -13,7 +13,13 @@ use std::{
 };
 use tokio::time::Instant;
 
-fn options(mut args: impl Iterator<Item = OsString>) -> Result<(Duration, PathBuf)> {
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    Config(PathBuf),
+    Training(PathBuf),
+}
+
+fn options(mut args: impl Iterator<Item = OsString>) -> Result<(Duration, Source)> {
     let seconds = args
         .next()
         .context("--paper-test requires a duration in seconds")?;
@@ -28,26 +34,26 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<(Duration, PathBu
         Instant::now().checked_add(duration).is_some(),
         "duration exceeds the system clock range"
     );
-    let path = args
-        .next()
-        .map_or_else(|| PathBuf::from("config.toml"), PathBuf::from);
+    let source = match args.next() {
+        Some(flag) if flag == "--warm-start" => Source::Training(PathBuf::from(
+            args.next()
+                .context("--warm-start requires a training recording")?,
+        )),
+        Some(path) => Source::Config(PathBuf::from(path)),
+        None => Source::Config(PathBuf::from("config.toml")),
+    };
     ensure!(
         args.next().is_none(),
-        "usage: --paper-test <seconds> [config.toml]"
+        "usage: --paper-test <seconds> [config.toml | --warm-start <recording>]"
     );
-    Ok((duration, path))
+    Ok((duration, source))
 }
 
 pub async fn command(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let (duration, path) = options(args)?;
-    let (configuration, config) = read_config(&path)?;
-    let experiment = Experiment::new(&config);
-    let setup = RunSetup {
-        configuration,
-        config,
-        experiment,
-        training: None,
-        resumed_from: None,
+    let (duration, source) = options(args)?;
+    let setup = match source {
+        Source::Config(path) => RunSetup::from_config(&path)?,
+        Source::Training(path) => RunSetup::from_training(&path, now_ms())?,
     };
     let run = LiveRun::new(Path::new("runs"), 0, setup, true, &exchange::client()?)?;
     eprintln!("Paper test recording in {}", run.directory.display());
@@ -104,6 +110,7 @@ impl Evidence {
 }
 
 async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
+    let initial = run.engine.snapshot();
     let mut evidence = Evidence::default();
     let mut ticker = live_ticker();
     let started = Instant::now();
@@ -144,12 +151,13 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
         .with_context(|| format!("save {}", directory.display()))?;
     let replayed = replay::report(&directory, None)?;
     let modes: Vec<_> = snapshot["evaluation"].as_array().context("missing model evaluations")?.iter()
-        .map(|evaluation| {
+        .enumerate().map(|(i, evaluation)| {
             let mode = &evaluation["mode"];
             let assessment = snapshot["assessments"].as_array().and_then(|values|
                 values.iter().find(|value| &value["mode"] == mode));
             json!({
                 "mode": mode,
+                "initial_scored_windows": initial["evaluation"][i]["all"]["count"],
                 "forecast_available_at_last_assessment": assessment.is_some_and(|a| !a["forecast"].is_null()),
                 "scored_windows": evaluation["all"]["count"],
                 "paired_scored_windows": evaluation["paired"]["count"],
@@ -164,8 +172,10 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
         .as_array()
         .context("missing paper portfolios")?
         .iter()
-        .map(|p| {
-            json!({"name": p["name"], "balance": p["balance"], "equity": p["equity"],
+        .enumerate()
+        .map(|(i, p)| {
+            json!({"name": p["name"], "starting_balance": initial["portfolios"][i]["balance"],
+            "balance": p["balance"], "equity": p["equity"],
             "closed_trades": p["trades"], "fees": p["fees"], "liquidations": p["liquidations"],
             "last_reason": p["last_reason"]})
         })
@@ -176,6 +186,8 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
     Ok(json!({
         "paper_only":true, "exchange":snapshot["exchange"], "symbol":snapshot["symbol"],
         "collection_status":evidence.status(completed), "stop_reason":stop_reason,
+        "warm_start":replayed["warm_start"], "first_recorded_event_ms":replayed["recording"]["started_ms"],
+        "initial_completed_observations":initial["calibration"]["completed"],
         "requested_seconds":duration.as_secs_f64(), "collection_elapsed_ms":elapsed.as_millis(),
         "recording_path":directory.join(replay::FILE), "checkpoint_path":directory.join("checkpoint.json"),
         "recorded_events":replayed["recording"]["events"], "market_events":evidence.market_events,
@@ -190,19 +202,25 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Config;
     use crate::{
         audit::Audit,
         checkpoint::Checkpoint,
         engine::Engine,
         market::{now_ms, Book, Candle, Mark},
     };
+    use crate::{Config, Experiment};
     use tokio::{
         sync::{mpsc, watch},
         task::JoinSet,
     };
 
     fn recorded_fixture() -> Result<(LiveRun, mpsc::Sender<MarketEvent>)> {
+        let setup =
+            RunSetup::from_config(&Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml"))?;
+        recorded_fixture_with(setup)
+    }
+
+    fn recorded_fixture_with(setup: RunSetup) -> Result<(LiveRun, mpsc::Sender<MarketEvent>)> {
         let session = format!(
             "hebel-timed-{}-{}",
             std::process::id(),
@@ -210,20 +228,21 @@ mod tests {
         );
         let directory = std::env::temp_dir().join(&session);
         let audit = Audit::new(&directory)?;
-        let setup_config = include_str!("../config.toml").to_owned();
-        let config = Config::parse(&setup_config)?;
-        let experiment = Experiment::new(&config);
-        let recorder = Some(replay::Recorder::open(&directory, &setup_config, None)?);
+        let recorder = Some(replay::Recorder::open(
+            &directory,
+            &setup.configuration,
+            setup.training.as_ref(),
+        )?);
         let (market_tx, market_rx) = mpsc::channel(16);
         let (_, news_rx) = mpsc::channel(1);
         let (_, feed_health) = watch::channel(Vec::new());
         let run = LiveRun {
-            engine: Engine::new(config, experiment, audit),
-            setup_config,
+            engine: Engine::new(setup.config, setup.experiment, audit),
+            setup_config: setup.configuration,
             directory,
             session,
             feed_health,
-            training: None,
+            training: setup.training.map(|seed| seed.info),
             market_rx,
             news_rx,
             recorder,
@@ -262,16 +281,20 @@ mod tests {
         assert!(parse(&["2", "a.toml", "unexpected"]).is_err());
         assert_eq!(
             parse(&["2"]).unwrap(),
-            (Duration::from_secs(2), "config.toml".into())
+            (Duration::from_secs(2), Source::Config("config.toml".into()))
         );
+        assert_eq!(
+            parse(&["120", "--warm-start", "runs/TRAIN"]).unwrap(),
+            (
+                Duration::from_secs(120),
+                Source::Training("runs/TRAIN".into())
+            )
+        );
+        assert!(parse(&["120", "--warm-start"]).is_err());
+        assert!(parse(&["120", "--warm-start", "runs/TRAIN", "other.toml"]).is_err());
     }
 
-    #[tokio::test]
-    async fn collects_on_busy_feed_until_deadline_and_replays_before_suspension() -> Result<()> {
-        let (mut run, tx) = recorded_fixture()?;
-        let directory = run.directory.clone();
-        let start = now_ms() - 70_000;
-        // Record one completed and one pending window before timing the busy stream.
+    fn record_quote_history(run: &mut LiveRun, start: i64) -> Result<()> {
         let candles = (0..40)
             .rev()
             .map(|offset| Candle {
@@ -294,6 +317,15 @@ mod tests {
             run.recorder.as_mut().unwrap().event(at, &event)?;
             run.engine.step(at, event)?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collects_on_busy_feed_until_deadline_and_replays_before_suspension() -> Result<()> {
+        let (mut run, tx) = recorded_fixture()?;
+        let directory = run.directory.clone();
+        // Record one completed and one pending window before timing the busy stream.
+        record_quote_history(&mut run, now_ms() - 70_000)?;
         let feeder = tokio::spawn(async move { while tx.send(quote(now_ms())).await.is_ok() {} });
         let duration = Duration::from_millis(40);
         let report = tokio::time::timeout(Duration::from_secs(5), collect(run, duration)).await??;
@@ -317,6 +349,83 @@ mod tests {
             .unwrap()
             .iter()
             .all(|m| m["scored_windows"] == 0));
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_start_embeds_prior_paths_and_counts_only_new_forward_observations() -> Result<()>
+    {
+        let mut config = Config::parse(include_str!("../config.toml"))?;
+        config.horizon_secs = 8;
+        config.sample_interval_secs = 10;
+        config.min_samples = 2;
+        config.start_balance = 1234.5;
+        let configuration = toml::to_string(&config)?;
+        let setup = RunSetup {
+            experiment: Experiment::new(&config),
+            config,
+            configuration: configuration.clone(),
+            training: None,
+            resumed_from: None,
+        };
+        let (mut source, _tx) = recorded_fixture_with(setup)?;
+        let source_dir = source.directory.clone();
+        record_quote_history(&mut source, now_ms() - 80_000)?;
+        let through = source.engine.clock();
+        let training_snapshot = source.engine.snapshot();
+        assert!(
+            training_snapshot["evaluation"][0]["all"]["count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        source.stop().await?;
+        for start in [through - 1, through] {
+            assert!(RunSetup::from_training(&source_dir, start)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("at or after"));
+        }
+        let forward = RunSetup::from_training(&source_dir, through + 1)?;
+        assert_eq!(forward.configuration, configuration);
+        let (run, tx) = recorded_fixture_with(forward)?;
+        let directory = run.directory.clone();
+        // Replay must remain self-contained after the original source disappears.
+        std::fs::remove_dir_all(&source_dir)?;
+        tx.send(quote(now_ms())).await?;
+        let report = collect(run, Duration::from_millis(20)).await?;
+        assert_eq!(report["replay_matches"], true);
+        assert_eq!(report["collection_status"], "no_completed_observations");
+        assert_eq!(
+            report["warm_start"]["source_recording"],
+            source_dir.to_str().unwrap()
+        );
+        assert_eq!(report["warm_start"]["through_ms"], through);
+        assert_eq!(
+            report["warm_start"]["paths"],
+            training_snapshot["calibration"]["observations"]
+        );
+        assert_eq!(
+            report["calibration"]["observations"],
+            report["warm_start"]["paths"]
+        );
+        assert_eq!(report["initial_completed_observations"], 0);
+        assert_eq!(report["calibration"]["completed"], 0);
+        assert!(report["first_recorded_event_ms"].as_i64().unwrap() > through);
+        assert!(report["forecast_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["initial_scored_windows"] == 0));
+        assert!(report["portfolios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["starting_balance"] == 1234.5
+                && p["balance"] == 1234.5
+                && p["closed_trades"] == 0));
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }

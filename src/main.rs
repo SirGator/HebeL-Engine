@@ -429,10 +429,38 @@ struct RunSetup {
     resumed_from: Option<PathBuf>,
 }
 
-fn read_config(path: &Path) -> Result<(String, Config)> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let config = Config::parse(&text).with_context(|| format!("parse {}", path.display()))?;
-    Ok((text, config))
+impl RunSetup {
+    fn from_config(path: &Path) -> Result<Self> {
+        let configuration =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let config =
+            Config::parse(&configuration).with_context(|| format!("parse {}", path.display()))?;
+        let experiment = Experiment::new(&config);
+        Ok(Self {
+            configuration,
+            config,
+            experiment,
+            training: None,
+            resumed_from: None,
+        })
+    }
+
+    fn from_training(recording: &Path, start_ms: i64) -> Result<Self> {
+        let (configuration, training) = replay::training_seed(recording)?;
+        ensure!(
+            training.info.through_ms < start_ms,
+            "training recording ends at or after the live clock"
+        );
+        let config = Config::parse(&configuration).context("training recording configuration")?;
+        let experiment = training.experiment(&config)?;
+        Ok(Self {
+            configuration,
+            config,
+            experiment,
+            training: Some(training),
+            resumed_from: None,
+        })
+    }
 }
 
 struct LiveRun {
@@ -559,6 +587,10 @@ impl LiveRun {
 
     fn step(&mut self, event: Event) -> Result<bool> {
         let now = now_ms().max(self.engine.clock());
+        ensure!(
+            self.training.as_ref().is_none_or(|t| t.through_ms < now),
+            "evaluation starts before or at the end of training"
+        );
         if let Some(recorder) = &mut self.recorder {
             recorder
                 .event(now, &event)
@@ -701,38 +733,29 @@ async fn main() -> Result<()> {
     };
     ensure!(
         args.next().is_none() && !(record && resumed_from.is_some()),
-        "usage: semantic-leverage-engine [[--record] [config.toml | --warm-start <recording>] | --resume <run> | --replay <recording> | --paper-test <seconds> [config.toml]]"
+        "usage: semantic-leverage-engine [[--record] [config.toml | --warm-start <recording>] | --resume <run> | --replay <recording> | --paper-test <seconds> [config.toml | --warm-start <recording>]]"
     );
-    let (configuration, c, experiment, training) = if let Some(run) = &resumed_from {
+    let setup = if let Some(run) = resumed_from {
         let (configuration, config, experiment) =
-            Experiment::resume(checkpoint::Checkpoint::read(run)?)?;
-        (configuration, config, experiment, None)
+            Experiment::resume(checkpoint::Checkpoint::read(&run)?)?;
+        RunSetup {
+            configuration,
+            config,
+            experiment,
+            training: None,
+            resumed_from: Some(run),
+        }
     } else if let Some(recording) = &warm_from {
-        let (configuration, training) = replay::training_seed(recording)?;
-        ensure!(
-            training.info.through_ms < now_ms(),
-            "training recording ends at or after the live clock"
-        );
-        let c = Config::parse(&configuration).context("training recording configuration")?;
-        let experiment = training.experiment(&c)?;
-        (configuration, c, experiment, Some(training))
+        RunSetup::from_training(recording, now_ms())?
     } else {
-        let (configuration, c) = read_config(&path)?;
-        let experiment = Experiment::new(&c);
-        (configuration, c, experiment, None)
+        RunSetup::from_config(&path)?
     };
+    let c = setup.config.clone();
     let listener = tokio::net::TcpListener::bind(c.listen)
         .await
         .with_context(|| format!("bind dashboard to {}", c.listen))?;
     let local_address = listener.local_addr()?;
     let client = exchange::client()?;
-    let setup = RunSetup {
-        configuration,
-        config: c.clone(),
-        experiment,
-        training,
-        resumed_from,
-    };
     let run = LiveRun::new(Path::new("runs"), 0, setup, record, &client)?;
     let shared = Arc::new(RwLock::new(run.dashboard_status()));
     let (switches, requests) = mpsc::channel(1);
