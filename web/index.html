@@ -140,6 +140,22 @@ const variants = ['Technical', 'Semantic', 'Combined'];
 const exposureLabels = {instrument: 'Instrument', related_market: 'Related market', macroeconomy: 'Macroeconomy'};
 const duration = (start, end) => Number.isFinite(start) && Number.isFinite(end) && end >= start
     ? `${num((end - start) / 1000, 1)} s` : '—';
+function newsTimingLines(signal) {
+    const t = signal.timing;
+    const published = `Published to RSS ${duration(signal.published_ms, t.discovered_ms)}`;
+    const m = t.monotonic;
+    const times = m == null
+        ? [t.discovered_ms, t.embedded_ms, t.analysis_started_ms, signal.received_ms]
+        : [0, m.embedded_after_discovery_ms, m.analysis_started_after_discovery_ms, m.received_after_discovery_ms];
+    if (m != null && !times.every((n, i) => Number.isSafeInteger(n) && (i === 0 || times[i - 1] <= n))) {
+        return [published, 'Monotonic pipeline timing unavailable'];
+    }
+    const [discovered, embedded, started, received] = times;
+    return [
+        `${published} · RSS to signal ${duration(discovered, received)} (${m == null ? 'UTC' : 'monotonic'})`,
+        `To embedding ${duration(discovered, embedded)} · Qwen queue ${duration(embedded, started)} · Qwen ${duration(started, received)}`,
+    ];
+}
 const feedLabels = {waiting: 'Waiting', ready: 'Available', not_modified: 'Unchanged',
     request_error: 'Request failed', invalid_feed: 'Invalid feed', too_large: 'Feed too large'};
 function renderFeeds(feeds) {
@@ -238,11 +254,7 @@ function render(s) {
         semantic.push(`Severity ${num(event.severity, 2)} · Uncertainty ${num(event.uncertainty, 2)} · ${num(event.expected_duration_hours, 1)} h`);
         semantic.push(...Object.entries(event.effects).filter(([, value]) => value !== 'unknown')
             .map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`));
-        if (signal.timing) {
-            const timing = signal.timing;
-            semantic.push(`Published to RSS ${duration(signal.published_ms, timing.discovered_ms)} · RSS to signal ${duration(timing.discovered_ms, signal.received_ms)}`);
-            semantic.push(`To embedding ${duration(timing.discovered_ms, timing.embedded_ms)} · Qwen queue ${duration(timing.embedded_ms, timing.analysis_started_ms)} · Qwen ${duration(timing.analysis_started_ms, signal.received_ms)}`);
-        }
+        if (signal.timing) semantic.push(...newsTimingLines(signal));
     }
     text('semantic', semantic.join('\n'));
     text('calibration', [

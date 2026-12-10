@@ -20,11 +20,26 @@ const MAX_FEED_BYTES: usize = 8_000_000;
 const MAX_CONCURRENT_FEEDS: usize = 4;
 const MAX_SEEN: usize = 50_000;
 
+#[derive(Clone, Copy)]
+pub struct StageTime {
+    pub utc_ms: i64,
+    pub instant: Instant,
+}
+
+impl StageTime {
+    pub fn now() -> Self {
+        Self {
+            utc_ms: now_ms(),
+            instant: Instant::now(),
+        }
+    }
+}
+
 pub struct Article {
     pub id: u64,
     pub source: String,
     pub published_ms: i64,
-    pub discovered_ms: i64,
+    pub discovered: StageTime,
     pub title: String,
     pub summary: String,
 }
@@ -168,7 +183,7 @@ async fn download(client: &Client, url: &str, validators: Validators) -> Downloa
     let validators = Validators::from_headers(response.headers());
     let body = read_feed(response).await?;
     let feed = feed_rs::parser::parse(body.as_slice()).map_err(|_| FeedFailure::Invalid)?;
-    let discovered_ms = now_ms();
+    let discovered = StageTime::now();
     let articles = feed
         .entries
         .into_iter()
@@ -178,7 +193,7 @@ async fn download(client: &Client, url: &str, validators: Validators) -> Downloa
                 id: article_id(url, &entry.id),
                 source: source.clone(),
                 published_ms,
-                discovered_ms,
+                discovered,
                 title: entry
                     .title
                     .as_ref()
@@ -395,7 +410,7 @@ mod tests {
         Article {
             id,
             published_ms,
-            discovered_ms: published_ms,
+            discovered: StageTime::now(),
             source: String::new(),
             title: String::new(),
             summary: String::new(),

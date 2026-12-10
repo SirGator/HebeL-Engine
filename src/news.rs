@@ -2,7 +2,7 @@
 use crate::{
     config::NewsConfig,
     economics::{analyze, EconomicEvent, EmbeddingFilter, RecentEmbeddings, RelevantEmbedding},
-    feeds::{self, is_current, Article, FeedHealth},
+    feeds::{self, is_current, Article, FeedHealth, StageTime},
     market::now_ms,
 };
 use serde::{Deserialize, Serialize};
@@ -24,13 +24,53 @@ pub struct Signal {
     pub model: String,
     pub embedding_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timing: Option<NewsTiming>,
+    pub timing: Option<Box<NewsTiming>>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NewsTiming {
     pub discovered_ms: i64,
     pub embedded_ms: i64,
     pub analysis_started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic: Option<MonotonicNewsTiming>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MonotonicNewsTiming {
+    pub embedded_after_discovery_ms: u64,
+    pub analysis_started_after_discovery_ms: u64,
+    pub received_after_discovery_ms: u64,
+}
+
+impl MonotonicNewsTiming {
+    pub fn is_ordered(&self) -> bool {
+        self.embedded_after_discovery_ms <= self.analysis_started_after_discovery_ms
+            && self.analysis_started_after_discovery_ms <= self.received_after_discovery_ms
+    }
+}
+
+impl NewsTiming {
+    fn from_stages(
+        discovered: StageTime,
+        embedded: StageTime,
+        analysis_started: StageTime,
+        received: StageTime,
+    ) -> Self {
+        let elapsed_ms = |stage: StageTime| {
+            let elapsed = stage.instant.duration_since(discovered.instant);
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        };
+        Self {
+            discovered_ms: discovered.utc_ms,
+            embedded_ms: embedded.utc_ms,
+            analysis_started_ms: analysis_started.utc_ms,
+            monotonic: Some(MonotonicNewsTiming {
+                embedded_after_discovery_ms: elapsed_ms(embedded),
+                analysis_started_after_discovery_ms: elapsed_ms(analysis_started),
+                received_after_discovery_ms: elapsed_ms(received),
+            }),
+        }
+    }
 }
 #[derive(Debug)]
 pub enum NewsEvent {
@@ -83,7 +123,7 @@ impl<T> RetryQueue<T> {
 struct EmbeddedArticle {
     article: Article,
     embedding: RelevantEmbedding,
-    embedded_ms: i64,
+    embedded: StageTime,
 }
 
 async fn filter_articles(
@@ -105,13 +145,13 @@ async fn filter_articles(
             .await
         {
             Ok(Some(embedding)) => {
-                let embedded_ms = now_ms();
-                if is_current(article.published_ms, embedded_ms, max_age_ms)
+                let embedded = StageTime::now();
+                if is_current(article.published_ms, embedded.utc_ms, max_age_ms)
                     && out
                         .send(EmbeddedArticle {
                             article,
                             embedding,
-                            embedded_ms,
+                            embedded,
                         })
                         .await
                         .is_err()
@@ -171,11 +211,15 @@ async fn analyze_articles(
             continue;
         };
         budget.wait().await;
-        let analysis_started_ms = now_ms();
-        if !is_current(job.article.published_ms, analysis_started_ms, max_age_ms) {
+        let analysis_started = StageTime::now();
+        if !is_current(
+            job.article.published_ms,
+            analysis_started.utc_ms,
+            max_age_ms,
+        ) {
             continue;
         }
-        budget.starts.push_back(Instant::now());
+        budget.starts.push_back(analysis_started.instant);
         let event = match analyze(client, config, &job.article.title, &job.article.summary).await {
             Ok(event) => event,
             Err(_) => {
@@ -186,26 +230,27 @@ async fn analyze_articles(
                 continue;
             }
         };
-        let received_ms = now_ms();
-        if !is_current(job.article.published_ms, received_ms, max_age_ms) {
+        let received = StageTime::now();
+        if !is_current(job.article.published_ms, received.utc_ms, max_age_ms) {
             continue;
         }
-        recent.record(job.embedding.vector, received_ms);
+        recent.record(job.embedding.vector, received.utc_ms);
         let signal = Signal {
             id: format!("{:016x}", job.article.id),
             source: job.article.source,
             published_ms: job.article.published_ms,
-            received_ms,
+            received_ms: received.utc_ms,
             event,
             relevance: job.embedding.relevance,
             novelty,
             model: config.model.clone(),
             embedding_model: config.embedding_model.clone(),
-            timing: Some(NewsTiming {
-                discovered_ms: job.article.discovered_ms,
-                embedded_ms: job.embedded_ms,
-                analysis_started_ms,
-            }),
+            timing: Some(Box::new(NewsTiming::from_stages(
+                job.article.discovered,
+                job.embedded,
+                analysis_started,
+                received,
+            ))),
         };
         if out.send(NewsEvent::Signal(signal)).await.is_err() {
             return;
@@ -258,11 +303,50 @@ pub async fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn durations_remain_ordered_when_utc_moves_backwards() {
+        let origin = Instant::now();
+        let stage = |utc_ms, elapsed_ms| StageTime {
+            utc_ms,
+            instant: origin + Duration::from_millis(elapsed_ms),
+        };
+        let timing = NewsTiming::from_stages(
+            stage(10_000, 0),
+            stage(9_000, 300),
+            stage(8_000, 5_300),
+            stage(7_000, 8_600),
+        );
+        assert!(timing.monotonic.as_ref().unwrap().is_ordered());
+        assert_eq!(
+            serde_json::to_value(timing).unwrap(),
+            serde_json::json!({
+                "discovered_ms": 10_000,
+                "embedded_ms": 9_000,
+                "analysis_started_ms": 8_000,
+                "monotonic": {
+                    "embedded_after_discovery_ms": 300,
+                    "analysis_started_after_discovery_ms": 5_300,
+                    "received_after_discovery_ms": 8_600,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn historical_timing_round_trips_without_inferred_durations() {
+        let old = serde_json::json!({
+            "discovered_ms": 10_000, "embedded_ms": 9_000, "analysis_started_ms": 8_000
+        });
+        let timing = serde_json::from_value::<NewsTiming>(old.clone()).unwrap();
+        assert!(timing.monotonic.is_none());
+        assert_eq!(serde_json::to_value(timing).unwrap(), old);
+    }
+
     fn article(id: u64, published_ms: i64) -> Article {
         Article {
             id,
             published_ms,
-            discovered_ms: published_ms,
+            discovered: StageTime::now(),
             source: String::new(),
             title: String::new(),
             summary: String::new(),

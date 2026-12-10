@@ -95,17 +95,24 @@ struct NewsEvidence {
     extracted: u64,
     by_scope: BTreeMap<String, u64>,
     statuses: BTreeMap<String, u64>,
+    configured_model_tags: u64,
     timed_with_configured_models: u64,
+    monotonic_with_configured_models: u64,
     last_timed_signal: Option<Value>,
 }
 
 impl NewsEvidence {
     fn signal(&mut self, signal: &Signal, config: &NewsConfig) {
         self.extracted += 1;
+        if signal.model != config.model || signal.embedding_model != config.embedding_model {
+            return;
+        }
+        self.configured_model_tags += 1;
         if let Some(t) = &signal.timing {
-            if signal.model == config.model
-                && signal.embedding_model == config.embedding_model
-                && !signal.source.trim().is_empty()
+            if t.monotonic.as_ref().is_some_and(|m| m.is_ordered()) {
+                self.monotonic_with_configured_models += 1;
+            }
+            if !signal.source.trim().is_empty()
                 && 0 < t.discovered_ms
                 && t.discovered_ms <= t.embedded_ms
                 && t.embedded_ms <= t.analysis_started_ms
@@ -248,6 +255,21 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
         .iter()
         .find(|e| e["mode"] == "Semantic")
         .context("missing semantic evaluation")?;
+    let news_report = json!({
+        "enabled":news_config.enabled, "configured_model":news_config.model,
+        "configured_embedding_model":news_config.embedding_model,
+        "extracted_signals":news.extracted, "signals_by_assigned_exposure":news.by_scope,
+        "signals_with_configured_model_tags":news.configured_model_tags,
+        "signals_with_configured_model_tags_and_ordered_timing":news.timed_with_configured_models,
+        "signals_with_configured_model_tags_and_ordered_monotonic_timing":news.monotonic_with_configured_models,
+        "last_signal_with_qualified_timing":news.last_timed_signal,
+        "last_pipeline_status":snapshot["news_status"], "pipeline_status_events":news.statuses,
+        "configured_feed_count":news_config.feeds.len(), "feeds_at_stop":feeds_at_stop,
+        "retained_dominant_events_at_start":initial["calibration"]["semantic_events"],
+        "retained_dominant_events_at_stop":snapshot["calibration"]["semantic_events"],
+        "scored_semantic_forecasts":semantic["all"]["count"], "paired_evaluation":paired,
+        "paired_zero_drift":snapshot["baseline_evaluation"]["paired"],
+    });
     Ok(json!({
         "paper_only":true, "exchange":snapshot["exchange"], "symbol":snapshot["symbol"],
         "collection_status":evidence.status(completed), "stop_reason":stop_reason,
@@ -261,19 +283,7 @@ async fn collect(mut run: LiveRun, duration: Duration) -> Result<Value> {
         "fresh_at_stop":snapshot["fresh"], "replay_matches":replayed["result"] == snapshot,
         "calibration":snapshot["calibration"], "paper_trials":snapshot["paper_trials"],
         "forecast_evidence":modes, "portfolios":portfolios,
-        "news_evidence":{
-            "enabled":news_config.enabled, "configured_model":news_config.model,
-            "configured_embedding_model":news_config.embedding_model,
-            "extracted_signals":news.extracted, "signals_by_assigned_exposure":news.by_scope,
-            "signals_with_configured_model_tags_and_ordered_timing":news.timed_with_configured_models,
-            "last_signal_with_qualified_timing":news.last_timed_signal,
-            "last_pipeline_status":snapshot["news_status"], "pipeline_status_events":news.statuses,
-            "configured_feed_count":news_config.feeds.len(), "feeds_at_stop":feeds_at_stop,
-            "retained_dominant_events_at_start":initial["calibration"]["semantic_events"],
-            "retained_dominant_events_at_stop":snapshot["calibration"]["semantic_events"],
-            "scored_semantic_forecasts":semantic["all"]["count"], "paired_evaluation":paired,
-            "paired_zero_drift":snapshot["baseline_evaluation"]["paired"],
-        },
+        "news_evidence": news_report,
     }))
 }
 
@@ -422,10 +432,30 @@ mod tests {
         signal.id = "b".into();
         signal.event.affected_entity = "US economy".into();
         signal.timing.as_mut().unwrap().embedded_ms = now + 5;
+        // A wall-clock reversal can coexist with a valid monotonic measurement.
+        let monotonic = crate::news::MonotonicNewsTiming {
+            embedded_after_discovery_ms: 2,
+            analysis_started_after_discovery_ms: 2,
+            received_after_discovery_ms: 7,
+        };
+        signal.timing.as_mut().unwrap().monotonic = Some(monotonic.clone());
         tx.send(crate::news::NewsEvent::Signal(signal.clone()))
             .await?;
         signal.id = "c".into();
         signal.event.affected_entity = "unrelated".into();
+        signal.timing.as_mut().unwrap().monotonic = Some(crate::news::MonotonicNewsTiming {
+            received_after_discovery_ms: 1,
+            ..monotonic.clone()
+        });
+        tx.send(crate::news::NewsEvent::Signal(signal.clone()))
+            .await?;
+        signal.id = "d".into();
+        signal.embedding_model.push_str("-other");
+        signal.timing.as_mut().unwrap().monotonic = Some(monotonic);
+        tx.send(crate::news::NewsEvent::Signal(signal.clone()))
+            .await?;
+        signal.id = "e".into();
+        signal.embedding_model = config.news.embedding_model;
         signal.timing = None;
         tx.send(crate::news::NewsEvent::Signal(signal)).await?;
         tx.send(crate::news::NewsEvent::Status("local model ready"))
@@ -436,10 +466,15 @@ mod tests {
         let news = &report["news_evidence"];
         assert_eq!(report["replay_matches"], true);
         assert_eq!(news["enabled"], true);
-        assert_eq!(news["extracted_signals"], 3);
+        assert_eq!(news["extracted_signals"], 5);
+        assert_eq!(news["signals_with_configured_model_tags"], 4);
+        assert_eq!(
+            news["signals_with_configured_model_tags_and_ordered_monotonic_timing"],
+            1
+        );
         assert_eq!(
             news["signals_by_assigned_exposure"],
-            json!({"instrument":1,"macroeconomy":1,"unmatched":1})
+            json!({"instrument":1,"macroeconomy":1,"unmatched":3})
         );
         assert_eq!(
             news["signals_with_configured_model_tags_and_ordered_timing"],
