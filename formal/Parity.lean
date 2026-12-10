@@ -1,5 +1,6 @@
 import Hebel
 import ForecastScores
+import TailRisk
 import Lean.Data.Json
 
 /-! Rust's model tests consume the same examples. All score comparisons here are exact. -/
@@ -36,5 +37,26 @@ private def checkCases : Except String Bool := do
   return !cases.isEmpty && cases.all agrees
 
 #guard checkCases.toOption == some true
+
+private structure TailCase where
+  runs : List (Nat × Nat)  -- loss in percentage points, number of occurrences
+  expected : Nat × Nat    -- numerator and denominator, in percentage points
+  worst : Nat
+  deriving Lean.FromJson
+
+private def tailAgrees (c : TailCase) : Bool := Id.run do
+  let xs := (c.runs.flatMap fun (loss, count) => List.replicate count (loss : Rat)).mergeSort
+    (fun a b => decide (a ≥ b))
+  if h : 0 < xs.length then
+    return c.expected.2 > 0 && TailRisk.cvar99 xs h == (c.expected.1 : Rat) / c.expected.2 &&
+      xs[0] == (c.worst : Rat)
+  return false
+
+private def checkTailCases : Except String Bool := do
+  let json ← Lean.Json.parse (include_str "tail-cases.json")
+  let cases ← Lean.fromJson? (α := List TailCase) json
+  return !cases.isEmpty && cases.all tailAgrees
+
+#guard checkTailCases.toOption == some true
 
 end Hebel.Parity

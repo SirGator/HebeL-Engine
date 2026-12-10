@@ -206,7 +206,7 @@ fn read_recording(
         header.engine_version == env!("CARGO_PKG_VERSION")
             || matches!(
                 header.engine_version.as_str(),
-                "0.2.0" | "0.2.1" | "0.3.0" | "0.4.0" | "0.4.1" | "0.5.0-alpha.1"
+                "0.2.0" | "0.2.1" | "0.3.0" | "0.4.0" | "0.4.1" | "0.5.0-alpha.1" | "0.5.0-alpha.2"
             ),
         "recorded by engine {}, its model version is incompatible with replay",
         header.engine_version
@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn replay_preserves_recorded_versions_when_upgrading_the_forecast_model() -> Result<()> {
-        for recorded_version in ["0.2.0", "0.5.0-alpha.1"] {
+        for recorded_version in ["0.2.0", "0.5.0-alpha.1", "0.5.0-alpha.2"] {
             let mut capture = Vec::new();
             write_line(
                 &mut capture,

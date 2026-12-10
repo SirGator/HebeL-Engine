@@ -68,12 +68,26 @@ pub fn liquidation_upper(hits: usize, blocks: usize, alpha: f64) -> f64 {
 }
 
 pub fn tail_losses(losses: &mut [f64]) -> (f64, f64) {
-    losses.sort_unstable_by(|a, b| b.total_cmp(a));
-    let mass = losses.len() as f64 * 0.01;
-    let full = mass.floor() as usize;
-    let extra = (mass - full as f64) * losses.get(full).copied().unwrap_or(0.);
-    let average = (losses[..full].iter().sum::<f64>() + extra) / mass;
-    (average, losses[0])
+    let n = losses.len();
+    if n <= 100 {
+        let worst = *losses
+            .iter()
+            .max_by(|a, b| a.total_cmp(b))
+            .expect("nonempty loss sample");
+        return (worst, worst);
+    }
+
+    // At the cutoff, empirical expected shortfall is cutoff + 100/n * sum(excess).
+    // Equal values and the fractional atom each contribute zero excess.
+    let (tail, cutoff, _) = losses.select_nth_unstable_by(n / 100, |a, b| b.total_cmp(a));
+    let mut excess = 0.;
+    let mut worst = *cutoff;
+    for &loss in tail.iter() {
+        excess += loss - *cutoff;
+        worst = worst.max(loss);
+    }
+    let average = *cutoff + (100. / n as f64) * excess;
+    (average.min(worst), worst)
 }
 
 // Reuse the same resampled time blocks for all candidates within this assessment.
@@ -181,6 +195,36 @@ impl Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empirical_shortfall_matches_lean_fractional_tail_examples() {
+        #[derive(Deserialize)]
+        struct TailCase {
+            runs: Vec<(u32, usize)>,
+            expected: (u32, u32),
+            worst: u32,
+        }
+        let cases: Vec<TailCase> =
+            serde_json::from_str(include_str!("../formal/tail-cases.json")).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let mut losses: Vec<_> = case
+                .runs
+                .into_iter()
+                .flat_map(|(percent, count)| std::iter::repeat_n(f64::from(percent) / 100., count))
+                .collect();
+            let (cvar, worst) = tail_losses(&mut losses);
+            let expected = f64::from(case.expected.0) / f64::from(case.expected.1) / 100.;
+            assert!((cvar - expected).abs() <= 4. * f64::EPSILON * expected);
+            assert_eq!(worst, f64::from(case.worst) / 100.);
+            assert!(cvar <= worst);
+            if losses.len() <= 100 {
+                assert_eq!(cvar, worst);
+            }
+        }
+        let tiny = f64::from_bits(1);
+        assert_eq!(tail_losses(&mut [tiny; 10]), (tiny, tiny));
+    }
 
     #[test]
     fn clustered_losses_reduce_evidence_and_control_the_block_tail() {
