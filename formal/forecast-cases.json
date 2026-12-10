@@ -1,0 +1,12 @@
+[
+  {
+    "values": [5, -3, -5, 0, 9, 1, -1, 0, 2, -1, 5, 6],
+    "bounds": [-3, 6], "directionCounts": [4, 2, 6], "brierNumerators": [104, 152, 56],
+    "calibrationSize": 20, "correction": 17
+  },
+  {
+    "values": [-5, -4, -1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 4, 5],
+    "bounds": [-1, 2], "directionCounts": [6, 4, 10], "brierNumerators": [312, 392, 152],
+    "calibrationSize": 24, "correction": 20
+  }
+]

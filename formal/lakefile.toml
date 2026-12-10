@@ -1,0 +1,21 @@
+name = "hebel"
+defaultTargets = ["Hebel", "ForecastScores", "Bootstrap", "Parity"]
+leanOptions = { warningAsError = true }
+
+[[lean_lib]]
+name = "Hebel"
+
+[[lean_lib]]
+name = "ForecastScores"
+
+[[lean_lib]]
+name = "Bootstrap"
+
+[[lean_lib]]
+name = "Parity"
+needs = ["forecastCases"]
+
+[[input_file]]
+name = "forecastCases"
+path = "forecast-cases.json"
+text = true

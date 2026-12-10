@@ -2,6 +2,7 @@ mod analysis;
 mod audit;
 mod checkpoint;
 mod config;
+mod decision;
 mod economics;
 mod engine;
 mod exchange;

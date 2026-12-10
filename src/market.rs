@@ -67,7 +67,7 @@ pub struct Quote {
 }
 impl Quote {
     pub fn mid(self) -> f64 {
-        (self.book.bid + self.book.ask) * 0.5
+        self.book.bid.midpoint(self.book.ask)
     }
     pub fn spread_bps(self) -> f64 {
         (self.book.ask - self.book.bid) / self.mid() * 10000.

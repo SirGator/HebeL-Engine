@@ -268,8 +268,14 @@ function render(s) {
         const adjusted = forecast?.adjusted_quantiles80?.at(-1);
         const interval = adjusted ? `${num(adjusted.lower_bps)} to ${num(adjusted.upper_bps)}` : forecast
             ? `Warming up (${forecast.calibration_samples}/${forecast.calibration_minimum})` : '—';
-        const decision = plan ? `${a.decision} · ${plan.leverage}x · ${num(plan.notional)} USDT · SL ${plan.stop_bps} / TP ${plan.take_bps} bps`
-            : `No Trade · ${a?.reason || 'waiting for fresh quotes'}`;
+        const risk = a?.choice?.risk;
+        const blocks = Number.isFinite(a?.effective_blocks)
+            ? ` · ${num(a.effective_blocks, 1)} effective blocks / ${a.execution_cases} cases`
+            : '';
+        const decision = plan
+            ? `${a.decision} · ${plan.leverage}× · ${num(plan.notional)} USDT · SL ${plan.stop_bps} / TP ${plan.take_bps} bps`
+                + (risk ? ` · CVaR₉₉ ${pct(risk.cvar99)} · liquidation bound ${pct(risk.liquidation_upper)}` : '') + blocks
+            : `No Trade · ${a?.reason || 'waiting for fresh quotes'}${blocks}`;
         return [mode, pct(forecast?.p_down), pct(forecast?.p_flat), pct(forecast?.p_up),
             a?.matches?.selected ?? forecast?.samples ?? '—', a?.matches?.same_regime ?? '—', a?.matches?.same_event_kind ?? '—',
             q ? `${num(q.median_bps)} @ ${forecast.seconds.at(-1)} s` : '—',

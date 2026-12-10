@@ -45,8 +45,74 @@ pub struct Config {
     pub trail_fraction: f64,
     #[serde(default = "default_market_rest")]
     pub market_rest_url: String,
+    #[serde(default)]
+    pub decision: DecisionConfig,
     pub news: NewsConfig,
 }
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecisionConfig {
+    pub block_windows: u32,
+    pub min_effective_blocks: f64,
+    pub family_alpha: f64,
+    pub max_liquidation_probability: f64,
+    pub max_cvar_fraction: f64,
+    pub max_scenario_loss_fraction: f64,
+    pub cost_stress_factor: f64,
+    pub max_notional: f64,
+    pub notional_grid: Vec<f64>,
+    pub leverage_mode: LeverageMode,
+    pub fixed_leverage: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeverageMode {
+    #[default]
+    Adaptive,
+    Fixed,
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            block_windows: 2,
+            min_effective_blocks: 12.,
+            family_alpha: 0.05,
+            max_liquidation_probability: 0.15,
+            max_cvar_fraction: 0.01,
+            max_scenario_loss_fraction: 0.02,
+            cost_stress_factor: 1.5,
+            max_notional: 500.,
+            notional_grid: Vec::new(),
+            leverage_mode: LeverageMode::Adaptive,
+            fixed_leverage: 10.,
+        }
+    }
+}
+
+impl DecisionConfig {
+    fn validate(&self) -> Result<()> {
+        if !(1..=16).contains(&self.block_windows)
+            || !(2. ..=crate::model::HISTORY_LIMIT as f64).contains(&self.min_effective_blocks)
+            || !(0.01..=0.1).contains(&self.family_alpha)
+            || !(0. ..=1.).contains(&self.max_liquidation_probability)
+            || !(0. ..=1.).contains(&self.max_cvar_fraction)
+            || !(self.max_cvar_fraction..=1.).contains(&self.max_scenario_loss_fraction)
+            || !(1. ..=5.).contains(&self.cost_stress_factor)
+            || !self.max_notional.is_finite()
+            || self.max_notional < 5.
+            || !(1. ..=200.).contains(&self.fixed_leverage)
+            || self.notional_grid.len() > 8
+            || self.notional_grid.iter().any(|n| !n.is_finite() || *n < 5.)
+            || !self.notional_grid.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            bail!("invalid paper decision settings");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NewsConfig {
@@ -131,6 +197,7 @@ impl Config {
         Ok(c)
     }
     fn validate(&self) -> Result<()> {
+        self.decision.validate()?;
         let positive = [
             self.start_balance,
             self.max_spread_bps,
@@ -146,6 +213,9 @@ impl Config {
         ];
         if positive.iter().any(|x| !x.is_finite() || *x <= 0.)
             || nonnegative.iter().any(|x| !x.is_finite() || *x < 0.)
+            || [self.fee_bps, self.slippage_bps, self.liquidation_fee_bps]
+                .iter()
+                .any(|cost| !(cost * self.decision.cost_stress_factor).is_finite())
         {
             bail!("invalid numeric config")
         }
@@ -169,6 +239,7 @@ impl Config {
             || self.horizon_secs > 3600
             || self.sample_interval_secs
                 < self.horizon_secs + (2 * self.latency_ms + 999) / 1000 + 1
+            || self.sample_interval_secs.checked_mul(1000).is_none()
             || !(2..=crate::model::HISTORY_LIMIT as u64).contains(&self.min_samples)
         {
             bail!("invalid timing/sample configuration")
@@ -188,6 +259,9 @@ impl Config {
             || self.stop_bps.len() * self.take_bps.len() * self.leverage_grid.len() > 300
         {
             bail!("invalid search grid")
+        }
+        if crate::model::candidate_plans(self).count() > 1200 {
+            bail!("paper decision grid exceeds 1200 plans");
         }
         if !self.symbol.chars().all(|c| c.is_ascii_alphanumeric())
             || self.symbol.is_empty()

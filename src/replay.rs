@@ -206,7 +206,7 @@ fn read_recording(
         header.engine_version == env!("CARGO_PKG_VERSION")
             || matches!(
                 header.engine_version.as_str(),
-                "0.2.0" | "0.2.1" | "0.3.0" | "0.4.0"
+                "0.2.0" | "0.2.1" | "0.3.0" | "0.4.0" | "0.4.1" | "0.5.0-alpha.1"
             ),
         "recorded by engine {}, its model version is incompatible with replay",
         header.engine_version
@@ -291,10 +291,16 @@ mod tests {
 
     #[test]
     fn replay_matches_recorded_engine_through_training_trades_and_a_gap() -> Result<()> {
-        let config = Config::parse(CONFIG)?;
+        let mut config = Config::parse(CONFIG)?;
+        config.decision.max_liquidation_probability = 0.6;
+        config.decision.notional_grid = vec![100.];
+        config.leverage_grid = vec![1., 10.];
+        config.stop_bps = vec![10.];
+        config.take_bps = vec![20., 80.];
+        let fixture_config = toml::to_string(&config)?;
         let experiment = Experiment::new(&config);
         let mut engine = Engine::new(config, experiment, Audit::disabled());
-        let mut recorder = Recorder::new(Vec::new(), CONFIG, None)?;
+        let mut recorder = Recorder::new(Vec::new(), &fixture_config, None)?;
         let mut deliver = |now, event| -> Result<()> {
             recorder.event(now, &event)?;
             engine.step(now, event)?;
@@ -436,7 +442,7 @@ mod tests {
         let result = training_seed(&path);
         std::fs::remove_file(&path)?;
         let (configuration, seed) = result?;
-        assert_eq!(configuration, CONFIG);
+        assert_eq!(configuration, fixture_config);
         assert_eq!(seed.info.through_ms, expected["timestamp_ms"]);
         assert_eq!(seed.info.paths, expected["calibration"]["observations"]);
         assert_eq!(
@@ -457,7 +463,7 @@ mod tests {
             (seed.info.through_ms + 1000, true),
             (seed.info.through_ms, false),
         ] {
-            let mut recorder = Recorder::new(Vec::new(), CONFIG, Some(&seed))?;
+            let mut recorder = Recorder::new(Vec::new(), &fixture_config, Some(&seed))?;
             recorder.event(start, &Event::Tick)?;
             let result = replay(io::Cursor::new(recorder.finish()?), None);
             if should_succeed {
@@ -472,7 +478,7 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("end of training"));
             }
         }
-        let mut evaluation = Recorder::new(Vec::new(), CONFIG, None)?;
+        let mut evaluation = Recorder::new(Vec::new(), &fixture_config, None)?;
         let start = seed.info.through_ms + 1000;
         let close_ms = start - 1;
         let candles = (0..40)
@@ -526,7 +532,7 @@ mod tests {
         let evaluation = evaluation.finish()?;
         let cold = replay(io::Cursor::new(&evaluation), None)?;
         assert_eq!(cold["result"]["evaluation"][0]["all"]["count"], 0);
-        let incompatible = CONFIG.replace("BTCUSDT", "ETHUSDT");
+        let incompatible = fixture_config.replace("BTCUSDT", "ETHUSDT");
         let bad_seed = TrainingSeed {
             info: seed.info.clone(),
             model: seed.model.clone(),
@@ -558,32 +564,34 @@ mod tests {
     }
 
     #[test]
-    fn replay_preserves_the_original_version_when_evaluating_a_v020_recording() -> Result<()> {
-        let mut capture = Vec::new();
-        write_line(
-            &mut capture,
-            &Header::<TrainingSeed> {
-                format: FORMAT,
-                engine_version: "0.2.0".into(),
-                configuration: CONFIG.into(),
-                training: None,
-            },
-        )?;
-        write_line(
-            &mut capture,
-            &Frame::Event {
-                clock_ms: 1000,
-                event: Event::Tick,
-            },
-        )?;
-        write_line(&mut capture, &Frame::<Event>::End { events: 1 })?;
-        let report = replay(io::Cursor::new(capture), None)?;
-        assert_eq!(report["recording"]["engine_version"], "0.2.0");
-        assert_eq!(
-            report["evaluation_engine_version"],
-            env!("CARGO_PKG_VERSION")
-        );
-        assert_eq!(report["result"]["timestamp_ms"], 1000);
+    fn replay_preserves_recorded_versions_when_upgrading_the_forecast_model() -> Result<()> {
+        for recorded_version in ["0.2.0", "0.5.0-alpha.1"] {
+            let mut capture = Vec::new();
+            write_line(
+                &mut capture,
+                &Header::<TrainingSeed> {
+                    format: FORMAT,
+                    engine_version: recorded_version.into(),
+                    configuration: CONFIG.into(),
+                    training: None,
+                },
+            )?;
+            write_line(
+                &mut capture,
+                &Frame::Event {
+                    clock_ms: 1000,
+                    event: Event::Tick,
+                },
+            )?;
+            write_line(&mut capture, &Frame::<Event>::End { events: 1 })?;
+            let report = replay(io::Cursor::new(capture), None)?;
+            assert_eq!(report["recording"]["engine_version"], recorded_version);
+            assert_eq!(
+                report["evaluation_engine_version"],
+                env!("CARGO_PKG_VERSION")
+            );
+            assert_eq!(report["result"]["timestamp_ms"], 1000);
+        }
         Ok(())
     }
 }
