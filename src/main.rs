@@ -11,6 +11,7 @@ mod market;
 mod model;
 mod news;
 mod paper;
+mod paper_test;
 mod replay;
 mod research;
 
@@ -428,6 +429,12 @@ struct RunSetup {
     resumed_from: Option<PathBuf>,
 }
 
+fn read_config(path: &Path) -> Result<(String, Config)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let config = Config::parse(&text).with_context(|| format!("parse {}", path.display()))?;
+    Ok((text, config))
+}
+
 struct LiveRun {
     engine: Engine,
     setup_config: String,
@@ -560,6 +567,14 @@ impl LiveRun {
         self.engine.step(now, event)
     }
 
+    async fn next_event(&mut self, ticker: &mut tokio::time::Interval) -> Result<Event> {
+        tokio::select! {
+            event = self.market_rx.recv() => Ok(Event::Market(event.context("market workers terminated")?)),
+            Some(event) = self.news_rx.recv() => Ok(Event::from(event)),
+            _ = ticker.tick() => Ok(Event::Tick),
+        }
+    }
+
     async fn stop(mut self) -> Result<String> {
         self.workers.shutdown().await;
         let experiment = self.engine.suspend()?;
@@ -567,9 +582,15 @@ impl LiveRun {
             recorder.finish()?.get_ref().sync_all()?;
         }
         checkpoint::Checkpoint::save(&self.directory, self.setup_config, experiment)?;
-        println!("Checkpoint saved in {}", self.directory.display());
+        eprintln!("Checkpoint saved in {}", self.directory.display());
         Ok(self.session)
     }
+}
+
+fn live_ticker() -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
 }
 
 async fn run_live(
@@ -579,8 +600,7 @@ async fn run_live(
     template: Config,
     client: reqwest::Client,
 ) -> Result<()> {
-    let mut ticker = tokio::time::interval(Duration::from_millis(250));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticker = live_ticker();
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let mut sequence = 0;
@@ -626,9 +646,7 @@ async fn run_live(
                 }
                 continue;
             }
-            event = run.market_rx.recv() => Event::Market(event.context("market workers terminated")?),
-            Some(event) = run.news_rx.recv() => Event::from(event),
-            _ = ticker.tick() => Event::Tick,
+            event = run.next_event(&mut ticker) => event?,
         };
         if run.step(event)? {
             shared.write().await.snapshot = run.engine.snapshot();
@@ -640,6 +658,9 @@ async fn run_live(
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--paper-test") {
+        return paper_test::command(args).await;
+    }
     if first.as_deref().is_some_and(|arg| arg == "--replay") {
         let input = PathBuf::from(args.next().context("--replay requires a recording path")?);
         let training = match args.next() {
@@ -680,7 +701,7 @@ async fn main() -> Result<()> {
     };
     ensure!(
         args.next().is_none() && !(record && resumed_from.is_some()),
-        "usage: semantic-leverage-engine [[--record] [config.toml | --warm-start <recording>] | --resume <run> | --replay <recording>]"
+        "usage: semantic-leverage-engine [[--record] [config.toml | --warm-start <recording>] | --resume <run> | --replay <recording> | --paper-test <seconds> [config.toml]]"
     );
     let (configuration, c, experiment, training) = if let Some(run) = &resumed_from {
         let (configuration, config, experiment) =
@@ -696,10 +717,7 @@ async fn main() -> Result<()> {
         let experiment = training.experiment(&c)?;
         (configuration, c, experiment, Some(training))
     } else {
-        let configuration =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let c =
-            Config::parse(&configuration).with_context(|| format!("parse {}", path.display()))?;
+        let (configuration, c) = read_config(&path)?;
         let experiment = Experiment::new(&c);
         (configuration, c, experiment, None)
     };

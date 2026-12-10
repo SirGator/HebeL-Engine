@@ -78,6 +78,10 @@ impl Engine {
         self.now
     }
 
+    pub fn fresh_quote(&self) -> Option<Quote> {
+        self.quote().filter(|_| self.fresh)
+    }
+
     pub fn into_model(self) -> crate::model::Model {
         self.experiment.model
     }

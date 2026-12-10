@@ -130,6 +130,14 @@ cargo run --release -- --replay runs/SESSION > vergleich.json
 
 `--replay` verwendet die gespeicherte Konfiguration und die ursprüngliche Reihenfolge. Die Wiedergabe läuft ohne Netzwerk, Ollama oder Dashboard-Server. `result.evaluation` enthält den gepaarten Prognosevergleich, `result.baseline_evaluation` die Null-Drift-Referenz und `result.portfolios` die virtuellen Konten zum Zeitpunkt des letzten aufgezeichneten Ereignisses. Die aktuelle Version kann Aufzeichnungen ab v0.2 neu auswerten. Der Bericht weist die verwendete Entscheidungsversion aus. Alte Aufzeichnungen durchlaufen die aktuelle Paper-Logik mit der im Lauf gespeicherten Konfiguration. Die ursprüngliche Konfiguration bestimmt, welche Entitäten im Replay zuordenbar sind. Im Bericht stehen beide Versionsnummern. Der reguläre Stopp schreibt den Abschluss der Aufzeichnung. Ein fehlender Abschluss oder eine rückläufige Ereignisuhr führt zu einer Fehlermeldung.
 
+### Zeitlich begrenzter Paper-Test
+
+`cargo run --release -- --paper-test 180 config.toml` sammelt drei Minuten lang öffentliche Marktdaten mit den konfigurierten Feed-Workern. Die Konfigurationsdatei ist optional. Der Befehl läuft ohne Dashboard, speichert Aufzeichnung und Checkpoint unter `runs/` und spielt die Aufzeichnung unmittelbar danach offline ab.
+
+Der JSON-Bericht auf stdout enthält die Dateipfade, den letzten frischen Quote, die Zahl abgeschlossener Beobachtungen und die drei virtuellen Portfolios. `replay_matches` vergleicht den vollständigen API-Snapshot unmittelbar vor dem Stopp mit dem Replay-Ergebnis. `forecast_evidence` zeigt je Variante, ob bei der letzten verfügbaren Entscheidung eine Prognose vorlag und wie viele vorab erstellte Prognosen bereits bewertet wurden. Ein kurzer Lauf kann Beobachtungen sammeln, während alle Bewertungszähler noch bei null stehen.
+
+`collection_status` lautet nach mindestens einer abgeschlossenen Beobachtung `observations_collected`. Ohne frische Quotes oder vollständiges Beobachtungsfenster enthält der Bericht `no_fresh_quotes` oder `no_completed_observations`. Beide Fälle liefern einen Fehlerstatus an die Shell. Auch bei einem Signal schreibt die Engine einen Checkpoint und prüft das Replay. Der Bericht weist den vorzeitigen Stopp aus.
+
 ## Neustart und Auswertung
 
 ### Ein Experiment mit historischen Beobachtungen starten
