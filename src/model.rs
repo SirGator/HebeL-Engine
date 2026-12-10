@@ -1610,6 +1610,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release-mode benchmark, prints elapsed time"]
+    fn benchmark_warm_assessment() -> Result<()> {
+        use std::{hash::Hasher, hint::black_box, time::Instant};
+
+        let c = Config::parse(include_str!("../config.toml"))?;
+        let query = context(0.1, 0.1, 123);
+        let plans: Vec<_> = candidate_plans(&c).collect();
+        let mut model = Model::default();
+        for i in 0..DECISION_NEIGHBORS {
+            let scenarios = (0..plans.len())
+                .map(|j| {
+                    let normal = CandidateOutcome {
+                        bps: ((17 * i + 31 * j) % 97) as f64 - 28.,
+                        filled: true,
+                        liquidated: false,
+                    };
+                    let stressed = CandidateOutcome {
+                        bps: normal.bps - 8.,
+                        ..normal
+                    };
+                    Some(Scenario { normal, stressed })
+                })
+                .collect();
+            model.store(Observation {
+                context: query,
+                path: [((17 * i) % 97) as f64 - 48.; PATH_STEPS],
+                started_ms: Some(i as i64 * c.sample_interval_secs * 1000),
+                scenarios: Some(scenarios),
+            });
+        }
+        let assess = || model.assess(Mode::Technical, query, quote(100., 12_000_000), 1000., &c);
+        let first = assess();
+        assert!(first.choice.is_some());
+        assert_eq!(first.execution_cases, DECISION_NEIGHBORS);
+        let mut digest = std::hash::DefaultHasher::new();
+        digest.write(&serde_json::to_vec(&first)?);
+        for _ in 0..3 {
+            black_box(assess());
+        }
+        let mut batches = [std::time::Duration::ZERO; 7];
+        for batch in &mut batches {
+            let start = Instant::now();
+            for _ in 0..8 {
+                black_box(assess());
+            }
+            *batch = start.elapsed() / 8;
+        }
+        batches.sort_unstable();
+        println!(
+            "{} scenarios × {} plans, median {:?} per assessment, digest {:016x}",
+            first.execution_cases,
+            plans.len(),
+            batches[3],
+            digest.finish()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stressed_tail_limits_choose_the_other_tested_size_without_resizing() -> Result<()> {
         let mut config = Config::parse(include_str!("../config.toml"))?;
         config.min_samples = 10;

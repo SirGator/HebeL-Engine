@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 const STANDARD_RANKS: usize = 512;
+const BOOTSTRAP_SEED: u64 = 0x3c54_da91_73e5_4b81_u64;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Block {
@@ -92,7 +93,9 @@ pub fn tail_losses(losses: &mut [f64]) -> (f64, f64) {
 
 // Reuse the same resampled time blocks for all candidates within this assessment.
 pub struct Bootstrap {
-    weights: Vec<Vec<f64>>,
+    // Consecutive weights belong to independent draws of the same block.
+    block_weights: Vec<f64>,
+    draws: Vec<f64>,
     max_deficits: Vec<f64>,
     critical_index: usize,
 }
@@ -100,6 +103,15 @@ pub struct Bootstrap {
 pub struct Estimate {
     mean: f64,
     uncertainty: f64,
+}
+
+// SplitMix64 produces an identical sequence in live evaluations and replays.
+fn next_block(state: &mut u64, blocks: usize) -> usize {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value = *state;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((u128::from(value ^ (value >> 31)) * blocks as u128) >> 64) as usize
 }
 
 impl Bootstrap {
@@ -117,33 +129,26 @@ impl Bootstrap {
         if !(1..=draws).contains(&tail) {
             return None;
         }
-        // SplitMix64 produces an identical sequence in live evaluations and replays.
-        let mut state = 0x3c54_da91_73e5_4b81_u64;
-        let weights = (0..draws)
-            .map(|_| {
-                let mut weights = vec![0; block_sizes.len()];
-                for _ in block_sizes {
-                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                    let mut value = state;
-                    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                    let index = ((u128::from(value ^ (value >> 31)) * block_sizes.len() as u128)
-                        >> 64) as usize;
-                    weights[index] += 1;
-                }
-                let total = weights
-                    .iter()
-                    .zip(block_sizes)
-                    .map(|(weight, size)| weight * size)
-                    .sum::<usize>() as f64;
-                weights
-                    .into_iter()
-                    .map(|weight| weight as f64 / total)
-                    .collect()
-            })
-            .collect();
+        let mut state = BOOTSTRAP_SEED;
+        let mut block_weights = vec![0.; draws * block_sizes.len()];
+        let mut counts = vec![0; block_sizes.len()];
+        for draw in 0..draws {
+            counts.fill(0);
+            for _ in block_sizes {
+                counts[next_block(&mut state, block_sizes.len())] += 1;
+            }
+            let total = counts
+                .iter()
+                .zip(block_sizes)
+                .map(|(k, size)| k * size)
+                .sum::<usize>();
+            for (row, &count) in block_weights.chunks_exact_mut(draws).zip(&counts) {
+                row[draw] = count as f64 / total as f64;
+            }
+        }
         Some(Self {
-            weights,
+            block_weights,
+            draws: vec![0.; draws],
             max_deficits: vec![0.; draws],
             critical_index: draws - tail,
         })
@@ -152,27 +157,26 @@ impl Bootstrap {
     pub fn add(&mut self, blocks: &[Block]) -> Estimate {
         let n = blocks.iter().map(|b| b.observations).sum::<usize>() as f64;
         let mean = blocks.iter().map(|b| b.growth_sum).sum::<f64>() / n;
-        let draws: Vec<_> = self
-            .weights
+        let draw_count = self.draws.len();
+        self.draws.fill(-0.); // f64::sum identity, including signed zeros.
+        for (block, weights) in blocks
             .iter()
-            .map(|weights| {
-                blocks
-                    .iter()
-                    .zip(weights)
-                    .map(|(block, weight)| block.growth_sum * weight)
-                    .sum::<f64>()
-            })
-            .collect();
-        let draw_count = draws.len();
-        let center = draws.iter().sum::<f64>() / draw_count as f64;
-        let uncertainty = (draws
+            .zip(self.block_weights.chunks_exact(draw_count))
+        {
+            for (draw, weight) in self.draws.iter_mut().zip(weights) {
+                *draw += block.growth_sum * weight;
+            }
+        }
+        let center = self.draws.iter().sum::<f64>() / draw_count as f64;
+        let uncertainty = (self
+            .draws
             .iter()
             .map(|draw| (draw - center).powi(2))
             .sum::<f64>()
             / (draw_count - 1) as f64)
             .sqrt();
         if uncertainty > f64::EPSILON {
-            for (max, draw) in self.max_deficits.iter_mut().zip(draws) {
+            for (max, draw) in self.max_deficits.iter_mut().zip(&self.draws) {
                 // Invert the centered bootstrap statistic for a lower confidence bound.
                 *max = max.max((draw - mean) / uncertainty);
             }
@@ -181,8 +185,10 @@ impl Bootstrap {
     }
 
     pub fn critical(mut self, floor: f64) -> f64 {
-        self.max_deficits.sort_unstable_by(f64::total_cmp);
-        self.max_deficits[self.critical_index].max(floor)
+        let (_, critical, _) = self
+            .max_deficits
+            .select_nth_unstable_by(self.critical_index, f64::total_cmp);
+        critical.max(floor)
     }
 }
 
@@ -266,10 +272,43 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_draws_match_scalar_resampling_bit_for_bit() {
+        let sizes = [4, 1, 3, 5, 2];
+        let blocks = sizes.map(|size| Block {
+            observations: size,
+            growth_sum: 0.3 - size as f64 / 7.,
+            ..Block::default()
+        });
+        for alpha in [0.05 / 6., 0.01 / 6.] {
+            let mut bootstrap = Bootstrap::new(&sizes, alpha).unwrap();
+            bootstrap.add(&blocks);
+            bootstrap.add(&blocks); // Each new candidate gets fresh draw totals.
+            let mut state = BOOTSTRAP_SEED;
+            for actual in bootstrap.draws {
+                let mut counts = [0; 5];
+                for _ in &blocks {
+                    counts[next_block(&mut state, blocks.len())] += 1;
+                }
+                let n = sizes
+                    .iter()
+                    .zip(counts)
+                    .map(|(size, k)| size * k)
+                    .sum::<usize>();
+                let scalar = blocks
+                    .iter()
+                    .zip(counts)
+                    .map(|(block, k)| block.growth_sum * (k as f64 / n as f64))
+                    .sum::<f64>();
+                assert_eq!(scalar.to_bits(), actual.to_bits());
+            }
+        }
+    }
+
+    #[test]
     fn bootstrap_resolves_smallest_supported_tail_and_rejects_unattainable_ranks() {
         let critical = |alpha| {
             let mut bootstrap = Bootstrap::new(&[1], alpha)?;
-            let draws = bootstrap.weights.len();
+            let draws = bootstrap.draws.len();
             bootstrap.max_deficits = (1..=draws).rev().map(|rank| rank as f64).collect();
             Some((draws, bootstrap.critical(0.)))
         };
