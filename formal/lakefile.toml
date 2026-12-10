@@ -1,5 +1,5 @@
 name = "hebel"
-defaultTargets = ["Hebel", "ForecastScores", "Bootstrap", "TailRisk", "Parity"]
+defaultTargets = ["Hebel", "ForecastScores", "Bootstrap", "TailRisk", "Liquidation", "Parity"]
 leanOptions = { warningAsError = true }
 
 [[lean_lib]]
@@ -15,8 +15,11 @@ name = "Bootstrap"
 name = "TailRisk"
 
 [[lean_lib]]
+name = "Liquidation"
+
+[[lean_lib]]
 name = "Parity"
-needs = ["forecastCases", "tailCases"]
+needs = ["forecastCases", "tailCases", "liquidationCases"]
 
 [[input_file]]
 name = "forecastCases"
@@ -26,4 +29,9 @@ text = true
 [[input_file]]
 name = "tailCases"
 path = "tail-cases.json"
+text = true
+
+[[input_file]]
+name = "liquidationCases"
+path = "liquidation-cases.json"
 text = true

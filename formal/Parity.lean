@@ -1,6 +1,7 @@
 import Hebel
 import ForecastScores
 import TailRisk
+import Liquidation
 import Lean.Data.Json
 
 /-! Rust's model tests consume the same examples. All score comparisons here are exact. -/
@@ -58,5 +59,26 @@ private def checkTailCases : Except String Bool := do
   return !cases.isEmpty && cases.all tailAgrees
 
 #guard checkTailCases.toOption == some true
+
+private structure LiquidationCase where
+  blocks : Nat
+  hits : Nat
+  probability : Nat × Nat
+  alpha : Nat × Nat
+  deriving Lean.FromJson
+
+private def liquidationAgrees (c : LiquidationCase) : Bool :=
+  let p := (c.probability.1 : Rat) / c.probability.2
+  let alpha := (c.alpha.1 : Rat) / c.alpha.2
+  c.hits < c.blocks && c.probability.2 > 0 && c.alpha.2 > 0 &&
+    0 < p && p < 1 && 0 < alpha && alpha < 1 &&
+    Liquidation.cdf (Liquidation.binomial p c.blocks) c.hits == alpha
+
+private def checkLiquidationCases : Except String Bool := do
+  let json ← Lean.Json.parse (include_str "liquidation-cases.json")
+  let cases ← Lean.fromJson? (α := List LiquidationCase) json
+  return !cases.isEmpty && cases.all liquidationAgrees
+
+#guard checkLiquidationCases.toOption == some true
 
 end Hebel.Parity

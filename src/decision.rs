@@ -30,7 +30,8 @@ pub fn effective_blocks(sizes: &[usize]) -> f64 {
     }
 }
 
-// Finite-sample upper limit for blocks with any liquidation. Between-block independence is assumed.
+// Invert the binomial lower tail for independent blocks sharing one hit probability.
+// The logarithms and bisection approximate the exact endpoint in formal/Liquidation.lean.
 pub fn liquidation_upper(hits: usize, blocks: usize, alpha: f64) -> f64 {
     if blocks == 0 || hits >= blocks {
         return 1.;
@@ -230,6 +231,31 @@ mod tests {
         }
         let tiny = f64::from_bits(1);
         assert_eq!(tail_losses(&mut [tiny; 10]), (tiny, tiny));
+    }
+
+    #[test]
+    fn binomial_inversion_matches_lean_lower_tail_probabilities() {
+        #[derive(Deserialize)]
+        struct Case {
+            blocks: usize,
+            hits: usize,
+            probability: [u32; 2],
+            alpha: [u32; 2],
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../formal/liquidation-cases.json")).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let p = f64::from(case.probability[0]) / f64::from(case.probability[1]);
+            let alpha = f64::from(case.alpha[0]) / f64::from(case.alpha[1]);
+            let upper = liquidation_upper(case.hits, case.blocks, alpha);
+            // Nonzero counts use forty bisections of an interval of width at most one.
+            assert!((upper - p).abs() <= 2_f64.powi(-40) + 8. * f64::EPSILON);
+            assert!(liquidation_upper(case.hits, case.blocks, alpha / 2.) > p);
+            assert!(liquidation_upper(case.hits, case.blocks, 2. * alpha) < p);
+        }
+        assert_eq!(liquidation_upper(0, 0, 0.05), 1.);
+        assert_eq!(liquidation_upper(8, 8, 0.05), 1.);
     }
 
     #[test]
